@@ -119,21 +119,21 @@ mod windows_impl {
         let _ = DeleteObject(info.hbmMask.into());
         ReleaseDC(None, dc);
         let (w, h, mut bgra) = color?;
-        if bgra.chunks_exact(4).all(|px| px[3] == 0) {
+        if bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
             // No alpha channel: the mask says what is transparent (a white mask pixel).
             if let Some((mw, mh, m)) = mask {
                 if mw == w && mh >= h {
-                    for (px, mp) in bgra.chunks_exact_mut(4).zip(m.chunks_exact(4)) {
+                    for (px, mp) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(m.as_chunks::<4>().0) {
                         px[3] = if mp[0] == 0 { 255 } else { 0 };
                     }
                 }
             } else {
-                for px in bgra.chunks_exact_mut(4) {
+                for px in bgra.as_chunks_mut::<4>().0.iter_mut() {
                     px[3] = 255;
                 }
             }
         }
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0.iter_mut() {
             let a = px[3] as u32;
             for c in &mut px[..3] {
                 *c = ((*c as u32 * a + 127) / 255) as u8;
