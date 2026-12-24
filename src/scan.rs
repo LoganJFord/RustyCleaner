@@ -63,7 +63,7 @@ pub fn scan(app: &App, all_apps: &[App]) -> Report {
     s.registry();
     s.services();
     s.tasks();
-    s.findings.sort_by(|a, b| (a.confidence, a.kind, a.location.to_lowercase()).cmp(&(b.confidence, b.kind, b.location.to_lowercase())));
+    s.findings.sort_by_key(|f| (f.confidence, f.kind, f.location.to_lowercase()));
     Report { app: app.clone(), findings: s.findings, notes: s.notes }
 }
 
