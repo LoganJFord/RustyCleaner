@@ -6,7 +6,7 @@ registry keys, start-up entries, services and scheduled tasks, with the reason e
 **Double-click `rustycleaner.exe` to open the window**: pick a program on the left, untick anything you want to keep,
 then *Uninstall and clean* (runs the program's own uninstaller first) or *Remove leftovers only*. Both ask for a second
 click before anything happens. The window follows rustyfiles' look (`look.json`: theme, colours, accent, font, text size)
-when started as an add-on, and Windows' light/dark setting otherwise.
+when started as an add-on by rustyfiles 1.3.4 or later, and Windows' light/dark setting otherwise.
 
 The same from a terminal:
 
@@ -36,6 +36,10 @@ Findings come in three groups:
 - **Very likely**: a folder or key that has exactly the program's name, or its short name inside its publisher's folder.
 - **Check before removing**: weaker name matches, things another installed program also claims, and anything
   in a personal folder such as Documents.
+
+A folder that other programs live in too (all of `C:\Program Files\Adobe`, Steam's folder with its games) is never
+offered whole; the report says so in a note. A shortcut or start-up entry that points into another program's part of
+such a folder does not count as this program's.
 
 Run it as administrator to see every scheduled task; without that, some task entries can't be read and the report says so.
 
