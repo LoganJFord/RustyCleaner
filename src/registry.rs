@@ -51,7 +51,13 @@ pub fn targets_of(command: &str) -> Vec<String> {
     }
     let quoted = c.starts_with('"');
     let (first, rest) = first_token(c);
-    let first = first.trim().trim_end_matches(',').to_string();
+    let first = first.trim().trim_end_matches(',');
+    // An icon index, inside the quotes or after them: "C:\\A\\x.exe,1", C:\\A\\x.dll,-101.
+    let first = match first.rsplit_once(',') {
+        Some((path, index)) if !index.is_empty() && index.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit()) => path,
+        _ => first,
+    }
+    .to_string();
     if first.is_empty() {
         return Vec::new();
     }
@@ -150,21 +156,13 @@ mod windows_impl {
         findings: Vec<Finding>,
         seen: BTreeSet<String>,
         drives: BTreeSet<char>,
-        system_dirs: Vec<std::path::PathBuf>,
     }
 
     impl Ctx {
+        /// Only a full path can be judged: a bare name such as steam.exe or a URI such as ms-settings: is left alone.
         fn exists(&self, target: &str) -> Option<bool> {
             let t = win::expand(target);
-            if is_checkable(&t) {
-                return Some(Path::new(&t).exists());
-            }
-            // A bare file name: the shell finds it on the system folders and PATH.
-            if !t.contains(['\\', '/']) && !t.is_empty() {
-                let found = self.system_dirs.iter().any(|d| d.join(&t).exists());
-                return Some(found);
-            }
-            None
+            is_checkable(&t).then(|| Path::new(&t).exists())
         }
 
         fn drive_present(&self, target: &str) -> bool {
@@ -199,16 +197,7 @@ mod windows_impl {
                 drives.insert(d as char);
             }
         }
-        let mut system_dirs = Vec::new();
-        if let Some(root) = win::env_path("SystemRoot") {
-            system_dirs.push(root.join("System32"));
-            system_dirs.push(root.join("SysWOW64"));
-            system_dirs.push(root);
-        }
-        if let Some(path) = std::env::var_os("PATH") {
-            system_dirs.extend(std::env::split_paths(&path));
-        }
-        let mut cx = Ctx { findings: Vec::new(), seen: BTreeSet::new(), drives, system_dirs };
+        let mut cx = Ctx { findings: Vec::new(), seen: BTreeSet::new(), drives };
 
         for (hive, wow64) in [(HKLM, false), (HKLM, true), (HKCU, false)] {
             uninstall_entries(&mut cx, hive, wow64);
@@ -352,7 +341,8 @@ mod windows_impl {
                 let command = format!("{name}\\shell\\open\\command");
                 if let Some(k) = win::open(HKCR, &command, false) {
                     if let Some(c) = win::string(&k, "") {
-                        cx.check(win::join(HKCR, name), None, &c, "Program type: its Open command", false);
+                        // (a check only: the program often replaces the path itself, as a newer version did for magnet:)
+                        cx.check(win::join(HKCR, name), None, &c, "Program type: its Open command", true);
                     }
                 }
                 let icon = format!("{name}\\DefaultIcon");
@@ -408,6 +398,8 @@ mod tests {
         );
         assert_eq!(targets_of("\"C:\\A B\\x\" /s"), ["C:\\A B\\x", "C:\\A B\\x.exe"]);
         assert_eq!(targets_of("C:\\A\\x.exe /s"), ["C:\\A\\x.exe"]);
+        assert_eq!(targets_of("\"C:\\A\\Telegram.exe,1\""), ["C:\\A\\Telegram.exe"]);
+        assert_eq!(targets_of("C:\\A\\x.dll,-101"), ["C:\\A\\x.dll"]);
     }
 
     #[test]

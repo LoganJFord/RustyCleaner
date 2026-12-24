@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::apps::protected_dirs;
-use crate::matching::{bytes_point_into, is_within, judge_name, normalize_path, text_points_into, Identity, Other};
+use crate::matching::{bytes_point_into, is_within, judge_name, normalize_path, other_named, text_points_into, Identity, Other};
 use crate::model::{App, Confidence, Finding, Kind, Report};
 use crate::win::{self, Hive, HKCU, HKLM};
 
@@ -43,7 +43,7 @@ pub fn scan(app: &App, all_apps: &[App]) -> Report {
         .filter(|o| !o.registry_key.eq_ignore_ascii_case(&app.registry_key))
         .map(|o| Other {
             name: o.name.clone(),
-            identity: Identity::new(o, &[]),
+            identity: Identity::new(o, &exe_stems(o.install_dir.as_deref())),
             dir: o.install_dir.as_deref().map(normalize_path),
         })
         .collect();
@@ -200,6 +200,16 @@ impl Scanner<'_> {
             conf = Confidence::Check;
             reason = format!("{reason}. It is in a personal folder and may hold your own files");
         }
+        if conf != Confidence::Check {
+            // ProgramData\Splice holds Astra's and Beatmaker's data too.
+            let subfolders = std::fs::read_dir(path).into_iter().flatten().flatten().take(500).filter_map(|e| {
+                e.file_type().ok().filter(|t| t.is_dir()).and_then(|_| e.file_name().to_str().map(String::from))
+            });
+            if let Some(o) = other_named(&self.others, subfolders) {
+                conf = Confidence::Check;
+                reason = format!("{reason}, but it holds \"{o}\"'s folder too");
+            }
+        }
         self.add_folder(path, conf, reason);
     }
 
@@ -267,6 +277,18 @@ impl Scanner<'_> {
         win::join(hive, &p)
     }
 
+    /// A key that holds a subkey with another program's name (HKCU\SOFTWARE\Splice with Astra in it) is a check only.
+    fn unless_shared_key(&self, hive: Hive, wow64: bool, path: &str, conf: Confidence, reason: String) -> (Confidence, String) {
+        if conf == Confidence::Check {
+            return (conf, reason);
+        }
+        let subkeys = win::open(hive, path, wow64).map(|k| win::subkeys(&k)).unwrap_or_default();
+        match other_named(&self.others, subkeys) {
+            Some(o) => (Confidence::Check, format!("{reason}, but it holds \"{o}\"'s key too")),
+            None => (conf, reason),
+        }
+    }
+
     /// HKxx\SOFTWARE\<name> and HKxx\SOFTWARE\<publisher>\<name>.
     fn software_keys(&mut self, hive: Hive, wow64: bool) {
         let Some(root) = win::open(hive, "SOFTWARE", wow64) else { return };
@@ -275,11 +297,15 @@ impl Scanner<'_> {
                 let Some(pub_key) = win::open(hive, &format!("SOFTWARE\\{name}"), wow64) else { continue };
                 for inner in win::subkeys(&pub_key) {
                     if let Some((conf, reason)) = judge_name(&self.id, &self.others, &inner, true) {
-                        self.add(Kind::RegistryKey, conf, Self::reg_path(hive, wow64, &format!("SOFTWARE\\{name}\\{inner}")), None, reason, None);
+                        let path = format!("SOFTWARE\\{name}\\{inner}");
+                        let (conf, reason) = self.unless_shared_key(hive, wow64, &path, conf, reason);
+                        self.add(Kind::RegistryKey, conf, Self::reg_path(hive, wow64, &path), None, reason, None);
                     }
                 }
             } else if let Some((conf, reason)) = judge_name(&self.id, &self.others, &name, false) {
-                self.add(Kind::RegistryKey, conf, Self::reg_path(hive, wow64, &format!("SOFTWARE\\{name}")), None, reason, None);
+                let path = format!("SOFTWARE\\{name}");
+                let (conf, reason) = self.unless_shared_key(hive, wow64, &path, conf, reason);
+                self.add(Kind::RegistryKey, conf, Self::reg_path(hive, wow64, &path), None, reason, None);
             }
         }
     }

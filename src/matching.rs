@@ -234,11 +234,22 @@ pub fn judge_name(
     under_publisher: bool,
 ) -> Option<(Confidence, String)> {
     let m = id.match_name(name)?;
-    let rival = others.iter().find(|o| o.identity.strong.contains(&compact(name)));
+    let rank = |m: NameMatch| match m {
+        NameMatch::Exact => 2,
+        NameMatch::Weak => 1,
+        NameMatch::StartsWith => 0,
+    };
+    // Another program that claims the name as well as this one does, or better: "Photoshop" for Photoshop 2026 and 2027.
+    let rival = others.iter().find(|o| o.identity.match_name(name).is_some_and(|om| rank(om) >= rank(m)));
     if let Some(o) = rival {
-        // Only an exact name match can compete with the other program's claim.
-        return (m == NameMatch::Exact)
+        return (m != NameMatch::StartsWith)
             .then(|| (Confidence::Check, format!("Has this program's name, but \"{}\" uses it too", o.name)));
+    }
+    // The publisher's own name ("Splice" for Splice INSTRUMENT) is shared with its stablemates.
+    if id.is_publisher(name) {
+        if let Some(o) = others.iter().find(|o| o.identity.publishers.iter().any(|p| id.publishers.contains(p))) {
+            return Some((Confidence::Check, format!("Is the publisher's name, which \"{}\" shares", o.name)));
+        }
     }
     Some(match m {
         NameMatch::Exact => (Confidence::Likely, "Has exactly this program's name".into()),
@@ -247,6 +258,14 @@ pub fn judge_name(
         }
         NameMatch::Weak => (Confidence::Check, "Has a short name or .exe name this program uses".into()),
         NameMatch::StartsWith => (Confidence::Check, "Name starts with this program's name".into()),
+    })
+}
+
+/// The other program, if any, whose exact name one of these (a folder's subfolders, a key's subkeys) carries:
+/// a folder that holds another program's data is not this program's alone.
+pub fn other_named(others: &[Other], names: impl IntoIterator<Item = String>) -> Option<&str> {
+    names.into_iter().find_map(|n| {
+        others.iter().find(|o| o.identity.match_name(&n) == Some(NameMatch::Exact)).map(|o| o.name.as_str())
     })
 }
 
@@ -286,6 +305,32 @@ pub fn split_command(command: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_two_versions_share_is_only_a_check() {
+        // (each is known as "photoshop" by its exe name)
+        let stems = ["Photoshop".to_string()];
+        let id = Identity::new(&app("Adobe Photoshop 2026", "Adobe Inc.", "", "Adobe Photoshop 2026"), &stems);
+        let alone = judge_name(&id, &[], "Photoshop", true).unwrap();
+        assert_eq!(alone.0, Confidence::Likely);
+        let later = app("Adobe Photoshop 2027", "Adobe Inc.", "", "Adobe Photoshop 2027");
+        let others = [Other { name: later.name.clone(), identity: Identity::new(&later, &stems), dir: None }];
+        let shared = judge_name(&id, &others, "Photoshop", true).unwrap();
+        assert_eq!(shared.0, Confidence::Check);
+        assert!(shared.1.contains("Adobe Photoshop 2027"));
+    }
+
+    #[test]
+    fn the_publishers_name_is_shared_with_its_other_programs() {
+        let id = Identity::new(&app("Splice INSTRUMENT", "Splice", "C:\\Program Files\\Splice", "Splice INSTRUMENT"), &[]);
+        assert_eq!(judge_name(&id, &[], "Splice", false).unwrap().0, Confidence::Likely);
+        let others = [other(&app("Astra", "Splice", "", "Astra"))];
+        let j = judge_name(&id, &others, "Splice", false).unwrap();
+        assert_eq!(j.0, Confidence::Check);
+        assert!(j.1.contains("Astra"));
+        assert_eq!(other_named(&others, ["Sounds".to_string(), "Astra".to_string()]), Some("Astra"));
+        assert_eq!(other_named(&others, ["Sounds".to_string()]), None);
+    }
 
     fn app(name: &str, publisher: &str, dir: &str, key: &str) -> App {
         App {
