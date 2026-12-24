@@ -105,12 +105,7 @@ pub fn bytes_point_into(bytes: &[u8], root: &str) -> bool {
         return true;
     }
     (0..2).any(|offset| {
-        let units: Vec<u16> = bytes
-            .get(offset..)
-            .unwrap_or_default()
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
+        let units: Vec<u16> = bytes.get(offset..).unwrap_or_default().as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         text_points_into(&String::from_utf16_lossy(&units), root)
     })
 }
