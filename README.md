@@ -15,6 +15,7 @@ rustycleaner list                  every installed program
 rustycleaner list chrome           programs whose name contains "chrome"
 rustycleaner scan "Google Chrome"  what belongs to that program; changes nothing
 rustycleaner scan "Google Chrome" --json
+rustycleaner scan "Microsoft Visual C++ 2005 Redistributable" --key {837b34e3   one of two with the same name, by its uninstall key
 rustycleaner clean "Google Chrome" runs its uninstaller, scans again, shows what is left and asks before removing it
     --yes                 don't ask
     --all                 also remove the "check first" group

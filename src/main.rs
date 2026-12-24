@@ -59,7 +59,14 @@ fn main() -> ExitCode {
             }
         };
     }
-    let args: Vec<&str> = args.iter().filter(|a| !a.starts_with("--")).map(String::as_str).collect();
+    // --key <text>: picks one of several programs with the same name by its uninstall key.
+    let key_filter = args.iter().position(|a| a == "--key").and_then(|i| args.get(i + 1)).cloned();
+    let args: Vec<&str> = args
+        .iter()
+        .enumerate()
+        .filter(|(i, a)| !a.starts_with("--") && !(*i > 0 && args[i - 1] == "--key"))
+        .map(|(_, a)| a.as_str())
+        .collect();
     let apps = rustycleaner::apps::installed();
     match args.as_slice() {
         ["registry"] => {
@@ -135,7 +142,10 @@ fn main() -> ExitCode {
         }
         [verb @ ("scan" | "clean"), rest @ ..] if !rest.is_empty() => {
             let query = rest.join(" ");
-            let hits = find_apps(&apps, &query);
+            let mut hits = find_apps(&apps, &query);
+            if let Some(k) = &key_filter {
+                hits.retain(|a| a.registry_key.to_lowercase().contains(&k.to_lowercase()));
+            }
             let app = match hits.as_slice() {
                 [one] => *one,
                 [] => {
@@ -143,9 +153,9 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 many => {
-                    eprintln!("\"{query}\" matches {} programs. Give the full name of one:", many.len());
+                    eprintln!("\"{query}\" matches {} programs. Give the full name of one, or --key <part of its uninstall key>:", many.len());
                     for a in many {
-                        eprintln!("  {}", a.name);
+                        eprintln!("  {}  {}  {}", a.name, a.version, a.registry_key);
                     }
                     return ExitCode::FAILURE;
                 }
