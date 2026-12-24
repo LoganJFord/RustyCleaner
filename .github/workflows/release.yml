@@ -1,0 +1,29 @@
+# Builds the zip for a vX.Y.Z tag and attaches it to the release, as the rustyfiles add-on list requires.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            arch: x64
+          - target: aarch64-pc-windows-msvc
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --release --target ${{ matrix.target }}
+      - shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart("v")
+          Compress-Archive -Path "target/${{ matrix.target }}/release/cleanout.exe" -DestinationPath "cleanout-$v-${{ matrix.arch }}.zip"
+          Get-FileHash "cleanout-$v-${{ matrix.arch }}.zip" -Algorithm SHA256 | Format-List
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: cleanout-*.zip

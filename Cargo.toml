@@ -1,0 +1,19 @@
+[package]
+name = "cleanout"
+version = "0.1.0"
+edition = "2021"
+description = "Finds what an installed Windows program leaves on the computer. This version only reports; it deletes nothing."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
