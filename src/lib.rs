@@ -8,6 +8,7 @@ pub mod win;
 pub mod look;
 pub mod model;
 pub mod registry;
+pub mod icons;
 
 #[cfg(windows)]
 pub mod apps;

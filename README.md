@@ -5,7 +5,9 @@ registry keys, start-up entries, services and scheduled tasks, with the reason e
 
 **Double-click `rustycleaner.exe` to open the window**: pick a program on the left, untick anything you want to keep,
 then *Uninstall and clean* (runs the program's own uninstaller first) or *Remove leftovers only*. Both ask for a second
-click before anything happens. The window follows rustyfiles' look (`look.json`: theme, colours, accent, font, text size)
+click before anything happens. Tick several programs to uninstall them in one go: each program's own uninstaller runs
+in turn, then its certain and very likely leftovers go, and "check first" items are left alone. Each group of findings
+has a tick box that selects or clears all of it. The list shows each program's icon. The window follows rustyfiles' look (`look.json`: theme, colours, accent, font, text size)
 when started as an add-on by rustyfiles 1.3.4 or later, and Windows' light/dark setting otherwise.
 
 The same from a terminal:

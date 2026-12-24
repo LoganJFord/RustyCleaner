@@ -81,6 +81,7 @@ fn read_entry(hive: Hive, wow64: bool, id: &str, protected: &[String]) -> Option
         publisher: win::string(&key, "Publisher").unwrap_or_default(),
         install_dir: install_dir.map(|d| d.trim_matches('"').trim_end_matches('\\').to_string()),
         uninstall_command: uninstall.unwrap_or_default(),
+        display_icon: icon.unwrap_or_default(),
         registry_key: reg,
     };
     let recorded = recorded && app.install_dir.is_some();
@@ -126,7 +127,7 @@ mod tests {
     use super::*;
 
     fn app(name: &str, dir: Option<&str>) -> App {
-        App { name: name.into(), version: String::new(), publisher: String::new(), install_dir: dir.map(String::from), uninstall_command: String::new(), registry_key: name.into() }
+        App { name: name.into(), install_dir: dir.map(String::from), registry_key: name.into(), ..App::default() }
     }
 
     #[test]

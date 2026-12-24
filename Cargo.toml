@@ -2,7 +2,7 @@
 name = "rustycleaner"
 version = "0.1.2"
 edition = "2021"
-description = "Finds what an installed Windows program leaves on the computer. This version only reports; it deletes nothing."
+description = "Uninstalls a program and the files and registry entries it leaves behind; a rustyfiles add-on"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -10,7 +10,7 @@ serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Dxgi", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition", "Win32_UI_Controls", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_Threading", "Win32_System_Console", "Win32_Security"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Dxgi", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition", "Win32_UI_Controls", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_Threading", "Win32_System_Console", "Win32_Security", "Win32_System_Com"] }
 windows-numerics = "0.3"
 # HyperGlass, rustyfiles' own glass, from the rustyfiles commit the look was read from
 rf-glass = { git = "https://github.com/gelenmedya/rustyfiles", rev = "cfde774c6c0ee6d996170ae0a377161bb019b8a1" }

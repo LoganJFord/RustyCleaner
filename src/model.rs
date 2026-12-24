@@ -9,14 +9,17 @@ pub struct App {
     /// Install folder, if Windows recorded one or it could be worked out safely.
     pub install_dir: Option<String>,
     pub uninstall_command: String,
+    /// The DisplayIcon value: a file, with an icon index after a comma.
+    pub display_icon: String,
     /// Full registry path of the uninstall entry. Empty when scanning by name only.
     pub registry_key: String,
 }
 
 /// How sure we are that something belongs to the program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Confidence {
+    #[default]
     /// It is, or points into, the program's own install folder.
     Certain,
     /// Its name is exactly the program's name.
@@ -25,9 +28,10 @@ pub enum Confidence {
     Check,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
+    #[default]
     Folder,
     File,
     Shortcut,
@@ -51,7 +55,7 @@ impl Kind {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Finding {
     pub kind: Kind,
     pub confidence: Confidence,

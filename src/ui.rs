@@ -1,6 +1,7 @@
 //! The window: Win32, drawn with Direct2D and DirectWrite from rustyfiles'
 //! look. No child controls, so every part follows the palette.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -28,6 +29,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::clean::{Cleaner, Done};
+use crate::icons::Icon;
 use crate::look::{theme_arg, Color, Look, Material, Theme, Wash};
 use crate::model::{App, Confidence, Finding, Report};
 
@@ -77,6 +79,12 @@ impl Rect {
 enum Action {
     Select(usize),
     Toggle(usize),
+    /// Ticks or unticks every finding in a group of the current page.
+    ToggleGroup(Vec<usize>, bool),
+    /// Ticks a program for the batch uninstall.
+    Tick(usize),
+    UntickAll,
+    Batch,
     Page(Page),
     RegScan,
     RegClean,
@@ -101,6 +109,10 @@ enum Page {
 
 enum Msg {
     Apps(Vec<App>),
+    Icons(HashMap<String, Icon>),
+    Progress(String),
+    /// A batch uninstall's results, one entry per program, and the backups' folder.
+    Batched(Vec<(String, Vec<Done>)>, PathBuf),
     Registry(Vec<Finding>),
     Scanned(Report),
     Cleaned(Vec<Done>, PathBuf),
@@ -157,6 +169,12 @@ struct State {
     glass_failed: bool,
     fonts: Option<Fonts>,
     apps: Vec<App>,
+    icons: HashMap<String, Icon>,
+    bitmaps: HashMap<String, ID2D1Bitmap>,
+    /// Programs ticked for a batch uninstall, by uninstall key (two can share a name).
+    ticked: BTreeSet<String>,
+    confirm_batch: bool,
+    batch_done: Vec<(String, Vec<Done>)>,
     filtered: Vec<usize>,
     query: String,
     selected: Option<usize>,
@@ -264,6 +282,11 @@ pub fn run(args: &[String]) -> i32 {
             tracking: false,
             elevated: is_elevated(),
             inbox: Arc::new(Mutex::new(Vec::new())),
+            icons: HashMap::new(),
+            bitmaps: HashMap::new(),
+            ticked: BTreeSet::new(),
+            confirm_batch: false,
+            batch_done: Vec::new(),
         });
         let hwnd = CreateWindowExW(
             ex_style,
@@ -402,6 +425,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             };
             if !ok {
                 s.gfx = None;
+                s.bitmaps.clear();
             }
             s.repaint();
             LRESULT(0)
@@ -680,10 +704,40 @@ impl State {
                     let key = self.selected.and_then(|i| self.apps.get(i)).map(|a| a.registry_key.clone());
                     self.apps = apps;
                     self.selected = key.and_then(|k| self.apps.iter().position(|a| a.registry_key.eq_ignore_ascii_case(&k)));
+                    self.ticked.retain(|k| self.apps.iter().any(|a| &a.registry_key == k));
+                    // Icons for the programs that have none yet, read off the window's thread.
+                    let missing: Vec<App> = self.apps.iter().filter(|a| !self.icons.contains_key(&a.registry_key)).cloned().collect();
+                    if !missing.is_empty() {
+                        let inbox = self.inbox.clone();
+                        let hwnd = self.hwnd.0 as isize;
+                        let size = (self.row_h() * 0.6).round() as u32;
+                        std::thread::spawn(move || post(&inbox, hwnd, Msg::Icons(crate::icons::load_all(&missing, size.clamp(16, 64)))));
+                    }
                     if self.report.is_none() && self.phase == Phase::Idle {
                         self.status = format!("{} programs installed. Pick one to see what it leaves behind.", self.apps.len());
                     }
                     self.filter();
+                }
+                Msg::Icons(icons) => {
+                    self.icons.extend(icons);
+                }
+                Msg::Progress(text) => {
+                    self.status = text;
+                }
+                Msg::Batched(results, dir) => {
+                    let (ok, failed) = results.iter().flat_map(|(_, d)| d).fold((0, 0), |(o, f), d| if d.ok { (o + 1, f) } else { (o, f + 1) });
+                    self.status = format!("{} programs done: {ok} items removed, {failed} failed. Backups are in {}.", results.len(), dir.display());
+                    self.batch_done = results;
+                    self.done.clear();
+                    self.backup_dir = Some(dir);
+                    self.ticked.clear();
+                    self.report = None;
+                    self.selected = None;
+                    self.phase = Phase::Done;
+                    self.detail_scroll = 0.0;
+                    let inbox = self.inbox.clone();
+                    let hwnd = self.hwnd.0 as isize;
+                    std::thread::spawn(move || post(&inbox, hwnd, Msg::Apps(crate::apps::installed())));
                 }
                 Msg::Registry(findings) => {
                     if self.phase == Phase::Scanning && self.page == Page::Registry {
@@ -788,6 +842,7 @@ impl State {
                 if self.phase == Phase::Cleaning {
                     return;
                 }
+                self.batch_done.clear();
                 self.selected = Some(i);
                 self.report = None;
                 self.done.clear();
@@ -809,6 +864,79 @@ impl State {
                     *c = !*c;
                 }
                 self.confirm = None;
+            }
+            Action::ToggleGroup(idxs, on) => {
+                let list = if self.page == Page::Registry { &mut self.reg_checked } else { &mut self.checked };
+                for i in idxs {
+                    if let Some(c) = list.get_mut(i) {
+                        *c = on;
+                    }
+                }
+                self.confirm = None;
+            }
+            Action::Tick(i) => {
+                if self.phase == Phase::Cleaning {
+                    return;
+                }
+                if let Some(a) = self.apps.get(i) {
+                    let key = a.registry_key.clone();
+                    if !self.ticked.remove(&key) {
+                        self.ticked.insert(key);
+                    }
+                }
+                self.confirm_batch = false;
+            }
+            Action::UntickAll => {
+                self.ticked.clear();
+                self.confirm_batch = false;
+            }
+            Action::Batch => {
+                if !self.confirm_batch {
+                    self.confirm_batch = true;
+                    return;
+                }
+                self.confirm_batch = false;
+                // In the list's order, so the results read the way the list does.
+                let keys: Vec<String> = self.apps.iter().filter(|a| self.ticked.contains(&a.registry_key)).map(|a| a.registry_key.clone()).collect();
+                if keys.is_empty() {
+                    return;
+                }
+                self.phase = Phase::Cleaning;
+                self.confirm = None;
+                self.report = None;
+                self.status = format!("Uninstalling {} programs, one at a time...", keys.len());
+                let inbox = self.inbox.clone();
+                let hwnd = self.hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    let mut results = Vec::new();
+                    let total = keys.len();
+                    for (n, key) in keys.iter().enumerate() {
+                        // The list is read again each time: an uninstaller may take other entries with it.
+                        let all = crate::apps::installed();
+                        let Some(app) = all.iter().find(|a| &a.registry_key == key).cloned() else { continue };
+                        post(&inbox, hwnd, Msg::Progress(format!("{} of {total}: running the uninstaller of {}. Answer its windows; the leftovers go next.", n + 1, app.name)));
+                        let mut done = Vec::new();
+                        if !app.uninstall_command.is_empty() {
+                            if let Err(e) = crate::clean::run_uninstaller(&app) {
+                                let f = Finding { kind: crate::model::Kind::RegistryKey, confidence: Confidence::Certain, location: app.registry_key.clone(), value: None, reason: "The program's own uninstaller".into(), size_bytes: None };
+                                done.push(Done { finding: f, ok: false, detail: format!("The uninstaller did not finish: {e}") });
+                            }
+                        }
+                        post(&inbox, hwnd, Msg::Progress(format!("{} of {total}: removing what {} left behind...", n + 1, app.name)));
+                        let report = crate::scan::scan(&app, &crate::apps::installed());
+                        let chosen: Vec<Finding> = report.findings.into_iter().filter(|f| f.confidence != Confidence::Check).collect();
+                        match Cleaner::new(&app) {
+                            Ok(mut c) => {
+                                c.remove(&chosen);
+                                done.extend(c.done);
+                            }
+                            Err(e) => done.push(Done { finding: chosen.first().cloned().unwrap_or_default(), ok: false, detail: e }),
+                        }
+                        results.push((app.name.clone(), done));
+                    }
+                    let dir = crate::clean::data_dir().map(|d| d.join("backups")).unwrap_or_default();
+                    post(&inbox, hwnd, Msg::Batched(results, dir));
+                });
             }
             Action::Page(page) => {
                 if self.phase == Phase::Cleaning || page == self.page {
@@ -912,6 +1040,7 @@ impl State {
             Action::Back => {
                 self.phase = Phase::Idle;
                 self.done.clear();
+                self.batch_done.clear();
                 if self.page == Page::Registry {
                     self.start_registry_scan();
                 } else {
@@ -1087,6 +1216,7 @@ impl State {
         };
         if result.is_err() {
             self.gfx = None;
+            self.bitmaps.clear();
         }
         // The hit list was rebuilt: the hovered index is only valid against the new one.
         let (mx, my) = self.mouse;
@@ -1229,6 +1359,32 @@ impl<'a> Painter<'a> {
         self.text(label, &self.fonts.semibold, Rect::new(r.x + (r.w - tw) / 2.0, r.y, tw + 2.0, r.h), fg);
     }
 
+    /// The program's icon in `r`, or a plain tile with its initial.
+    fn icon(&mut self, key: &str, name: &str, r: Rect) {
+        let p = self.s.look.palette.clone();
+        if !self.s.bitmaps.contains_key(key) {
+            if let Some(ic) = self.s.icons.get(key) {
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                let made = unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width: ic.w, height: ic.h }, Some(ic.bgra.as_ptr() as *const _), ic.w * 4, &props) };
+                if let Ok(b) = made {
+                    self.s.bitmaps.insert(key.to_string(), b);
+                }
+            }
+        }
+        if let Some(b) = self.s.bitmaps.get(key) {
+            unsafe { self.rt.DrawBitmap(b, Some(&r.d2d()), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+        } else {
+            self.round(r, 4.0 * self.sc, p.hover);
+            let initial: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+            let tw = self.s.text_width(&initial, &self.fonts.semibold);
+            self.text(&initial, &self.fonts.semibold, Rect::new(r.x + (r.w - tw) / 2.0, r.y, tw + 2.0, r.h), p.text_secondary);
+        }
+    }
+
     fn checkbox(&self, r: Rect, on: bool) {
         let p = &self.s.look.palette;
         let radius = 3.0 * self.sc;
@@ -1336,9 +1492,18 @@ impl<'a> Painter<'a> {
             } else if hover {
                 self.round(r, 4.0 * sc, p.hover);
             }
-            let app = &self.s.apps[i];
-            let tx = Rect::new(r.x + 12.0 * sc, r.y + 4.0 * sc, r.w - 24.0 * sc, r.h * 0.5);
-            let sub = Rect::new(r.x + 12.0 * sc, r.y + r.h * 0.5 - 2.0 * sc, r.w - 24.0 * sc, r.h * 0.45);
+            let app = self.s.apps[i].clone();
+            // A tick box for the batch uninstall, then the icon, then the name.
+            let cb = 16.0 * sc;
+            let cb_r = Rect::new(r.x + 10.0 * sc, r.y + (r.h - cb) / 2.0, cb, cb);
+            self.hit(Rect::new(r.x, r.y, cb + 20.0 * sc, r.h), Action::Tick(i));
+            self.checkbox(cb_r, self.s.ticked.contains(&app.registry_key));
+            let ic = (r.h * 0.6).round();
+            let ic_r = Rect::new(cb_r.right() + 10.0 * sc, r.y + (r.h - ic) / 2.0, ic, ic);
+            self.icon(&app.registry_key, &app.name, ic_r);
+            let left = ic_r.right() + 10.0 * sc;
+            let tx = Rect::new(left, r.y + 4.0 * sc, r.right() - left - 12.0 * sc, r.h * 0.5);
+            let sub = Rect::new(left, r.y + r.h * 0.5 - 2.0 * sc, r.right() - left - 12.0 * sc, r.h * 0.45);
             let name = app.name.clone();
             let mut line2 = app.publisher.clone();
             if !app.version.is_empty() {
@@ -1362,8 +1527,16 @@ impl<'a> Painter<'a> {
         let bar_h = 64.0 * sc;
         let body = Rect::new(d.x, d.y, d.w, d.h - bar_h);
 
+        if self.s.phase == Phase::Done && !self.s.batch_done.is_empty() {
+            self.draw_batch_done(d, p, bar_h);
+            return;
+        }
         let app = self.s.report.as_ref().map(|r| r.app.clone()).or_else(|| self.s.selected.and_then(|i| self.s.apps.get(i).cloned()));
         let Some(app) = app else {
+            if !self.s.ticked.is_empty() {
+                self.draw_ticked(d, p, bar_h);
+                return;
+            }
             let r = Rect::new(d.x + pad, d.y, d.w - 2.0 * pad, d.h);
             let msg = "Pick a program on the left to see what it leaves behind.";
             let w = self.s.text_width(msg, &self.fonts.regular);
@@ -1438,6 +1611,62 @@ impl<'a> Painter<'a> {
         self.draw_status(d, bar_h, p);
     }
 
+    /// The right pane while programs are ticked and none is selected: the list of what will be uninstalled.
+    fn draw_ticked(&mut self, d: Rect, p: &crate::look::Palette, bar_h: f32) {
+        let sc = self.sc;
+        let pad = 20.0 * sc;
+        let body = Rect::new(d.x, d.y, d.w, d.h - bar_h);
+        self.clip(body.inset(1.0));
+        let scroll = self.s.detail_scroll;
+        let mut y = d.y + pad - scroll;
+        let (x, w) = (d.x + pad, d.w - 2.0 * pad);
+        let names: Vec<(String, String)> = self.s.apps.iter().filter(|a| self.s.ticked.contains(&a.registry_key)).map(|a| (a.registry_key.clone(), a.name.clone())).collect();
+        self.text(&format!("{} programs ticked", names.len()), &self.fonts.heading, Rect::new(x, y, w, 28.0 * sc), p.text);
+        y += 28.0 * sc;
+        self.text("Uninstall and clean runs each program's own uninstaller in turn, then removes its certain and very likely leftovers. Anything in the \"check first\" group, such as data shared with a program you keep, is left alone.", &self.fonts.small_wrap, Rect::new(x, y, w, 40.0 * sc), p.text_secondary);
+        y += 48.0 * sc;
+        let row_h = (self.s.look.text_px() * 3.2 * sc).round();
+        for (key, name) in names {
+            let r = Rect::new(x, y, w, row_h);
+            let ic = (r.h * 0.6).round();
+            self.icon(&key, &name, Rect::new(r.x, r.y + (r.h - ic) / 2.0, ic, ic));
+            self.text(&name, &self.fonts.regular, Rect::new(r.x + ic + 10.0 * sc, r.y, r.w - ic - 10.0 * sc, r.h), p.text);
+            y += row_h;
+        }
+        self.s.detail_height = y + scroll - d.y + pad;
+        self.unclip();
+        self.draw_status(d, bar_h, p);
+    }
+
+    /// The right pane after a batch uninstall: each program's rows under its name.
+    fn draw_batch_done(&mut self, d: Rect, p: &crate::look::Palette, bar_h: f32) {
+        let sc = self.sc;
+        let pad = 20.0 * sc;
+        let body = Rect::new(d.x, d.y, d.w, d.h - bar_h);
+        self.clip(body.inset(1.0));
+        let scroll = self.s.detail_scroll;
+        let mut y = d.y + pad - scroll;
+        let (x, w) = (d.x + pad, d.w - 2.0 * pad);
+        let results = std::mem::take(&mut self.s.batch_done);
+        self.text(&format!("{} programs uninstalled and cleaned", results.len()), &self.fonts.heading, Rect::new(x, y, w, 28.0 * sc), p.text);
+        y += 36.0 * sc;
+        for (name, done) in &results {
+            self.text(name, &self.fonts.semibold, Rect::new(x, y, w, 24.0 * sc), p.text);
+            y += 26.0 * sc;
+            self.line(x, y, x + w, y, 1.0, p.divider);
+            y += 2.0 * sc;
+            if done.is_empty() {
+                self.text("Nothing was left behind.", &self.fonts.small, Rect::new(x, y, w, 20.0 * sc), p.text_tertiary);
+                y += 24.0 * sc;
+            }
+            y = self.done_rows(done, x, y, w, p) + 8.0 * sc;
+        }
+        self.s.batch_done = results;
+        self.s.detail_height = y + scroll - d.y + pad;
+        self.unclip();
+        self.draw_status(d, bar_h, p);
+    }
+
     /// Rows of findings with checkboxes, in titled groups. Returns the y below them.
     #[allow(clippy::too_many_arguments)]
     fn findings_rows(&mut self, findings: &[Finding], checked: &[bool], groups: Vec<(String, Vec<usize>, bool)>, x: f32, mut y: f32, w: f32, p: &crate::look::Palette) -> f32 {
@@ -1449,7 +1678,21 @@ impl<'a> Painter<'a> {
             }
             y += 6.0 * sc;
             let head = format!("{title}  ({})", idxs.len());
-            self.text(&head, &self.fonts.semibold, Rect::new(x, y, w, 24.0 * sc), if danger { p.danger } else { p.text });
+            // The group's own tick box: all of it, or none of it.
+            let all_on = idxs.iter().all(|&i| checked.get(i).copied().unwrap_or(false));
+            let any_on = idxs.iter().any(|&i| checked.get(i).copied().unwrap_or(false));
+            let cb = 16.0 * sc;
+            let head_r = Rect::new(x, y, w, 24.0 * sc);
+            let hover = self.hit(Rect::new(x - 8.0 * sc, y, w + 16.0 * sc, 24.0 * sc), Action::ToggleGroup(idxs.clone(), !all_on));
+            if hover {
+                self.round(Rect::new(x - 8.0 * sc, y, w + 16.0 * sc, 24.0 * sc), 4.0 * sc, p.hover);
+            }
+            let cb_r = Rect::new(x, y + (24.0 * sc - cb) / 2.0, cb, cb);
+            self.checkbox(cb_r, all_on);
+            if any_on && !all_on {
+                self.round(cb_r.inset(5.0 * sc), 1.0, p.accent);
+            }
+            self.text(&head, &self.fonts.semibold, Rect::new(x + cb + 12.0 * sc, head_r.y, w - cb - 12.0 * sc, head_r.h), if danger { p.danger } else { p.text });
             y += 26.0 * sc;
             self.line(x, y, x + w, y, 1.0, p.divider);
             y += 2.0 * sc;
@@ -1618,20 +1861,31 @@ impl<'a> Painter<'a> {
                     right -= w + 10.0 * sc;
                 }
             }
-            Phase::Idle if self.s.report.is_some() => {
+            Phase::Idle if self.s.report.is_some() || !self.s.ticked.is_empty() => {
                 let any = self.s.checked.iter().any(|&c| c);
                 let has_uninstaller = self.s.report.as_ref().is_some_and(|r| !r.app.uninstall_command.is_empty());
-                let buttons: Vec<(String, bool, bool, Action)> = match self.s.confirm {
-                    Some(skip) => vec![(if skip { "Click again to remove the ticked items" } else { "Click again to uninstall and clean" }.to_string(), false, true, Action::Clean { skip_uninstaller: skip })],
-                    None => {
-                        let mut b = Vec::new();
-                        if has_uninstaller {
-                            b.push(("Uninstall and clean".to_string(), true, false, Action::Clean { skip_uninstaller: false }));
+                let n = self.s.ticked.len();
+                let buttons: Vec<(String, bool, bool, Action)> = if self.s.confirm_batch {
+                    vec![(format!("Click again to uninstall {n} programs and clean up after them"), false, true, Action::Batch)]
+                } else if n > 0 {
+                    // The batch takes over the bar: the ticked programs are what the user is working on.
+                    vec![
+                        ("Untick all".to_string(), false, false, Action::UntickAll),
+                        (format!("Uninstall and clean {n} ticked program{}", if n == 1 { "" } else { "s" }), true, false, Action::Batch),
+                    ]
+                } else {
+                    match self.s.confirm {
+                        Some(skip) => vec![(if skip { "Click again to remove the ticked items" } else { "Click again to uninstall and clean" }.to_string(), false, true, Action::Clean { skip_uninstaller: skip })],
+                        None => {
+                            let mut b = Vec::new();
+                            if has_uninstaller {
+                                b.push(("Uninstall and clean".to_string(), true, false, Action::Clean { skip_uninstaller: false }));
+                            }
+                            if any && self.s.report.is_some() {
+                                b.push((if has_uninstaller { "Remove leftovers only" } else { "Remove the ticked items" }.to_string(), !has_uninstaller, false, Action::Clean { skip_uninstaller: true }));
+                            }
+                            b
                         }
-                        if any {
-                            b.push((if has_uninstaller { "Remove leftovers only" } else { "Remove the ticked items" }.to_string(), !has_uninstaller, false, Action::Clean { skip_uninstaller: true }));
-                        }
-                        b
                     }
                 };
                 for (label, primary, danger, action) in buttons.into_iter().rev() {
