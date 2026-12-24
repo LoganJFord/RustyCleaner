@@ -242,7 +242,9 @@ pub fn judge_name(
     // Another program that claims the name as well as this one does, or better: "Photoshop" for Photoshop 2026 and 2027.
     let rival = others.iter().find(|o| o.identity.match_name(name).is_some_and(|om| rank(om) >= rank(m)));
     if let Some(o) = rival {
-        return (m != NameMatch::StartsWith)
+        // A weak name two programs share (node, for Photoshop's node.exe and Node.js) is no evidence at all
+        // outside the publisher's folder.
+        return (m == NameMatch::Exact || (m == NameMatch::Weak && under_publisher))
             .then(|| (Confidence::Check, format!("Has this program's name, but \"{}\" uses it too", o.name)));
     }
     // The publisher's own name ("Splice" for Splice INSTRUMENT) is shared with its stablemates.
@@ -318,6 +320,11 @@ mod tests {
         let shared = judge_name(&id, &others, "Photoshop", true).unwrap();
         assert_eq!(shared.0, Confidence::Check);
         assert!(shared.1.contains("Adobe Photoshop 2027"));
+        // Photoshop ships node.exe; a Start Menu folder "node" is Node.js's, not a lead at all.
+        let id = Identity::new(&app("Adobe Photoshop 2026", "Adobe Inc.", "", "Adobe Photoshop 2026"), &["node".to_string()]);
+        let node = app("Node.js", "Node.js Foundation", "", "Node.js");
+        let others = [Other { name: node.name.clone(), identity: Identity::new(&node, &["node".to_string()]), dir: None }];
+        assert_eq!(judge_name(&id, &others, "node", false), None);
     }
 
     #[test]
