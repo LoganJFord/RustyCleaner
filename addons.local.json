@@ -3,7 +3,7 @@
     {
       "id": "rustycleaner",
       "name": "RustyCleaner",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "license": "MIT",
       "by": "community",
       "author": "LoganJFord",
@@ -11,14 +11,14 @@
       "source": "https://github.com/LoganJFord/RustyCleaner",
       "files": {
         "x64": {
-          "url": "https://github.com/LoganJFord/RustyCleaner/releases/download/v0.1.1/rustycleaner-0.1.1-x64.zip",
-          "sha256": "dd50bc3c1fa98443125213ac7c7bd5d29cad090d14f64420b4f83f1bb400aff7",
-          "size": 473671
+          "url": "https://github.com/LoganJFord/RustyCleaner/releases/download/v0.1.2/rustycleaner-0.1.2-x64.zip",
+          "sha256": "66551aef35276f16144e2e925c65a2b3a5506b03e767e85ed6fefcfa69475697",
+          "size": 474560
         },
         "arm64": {
-          "url": "https://github.com/LoganJFord/RustyCleaner/releases/download/v0.1.1/rustycleaner-0.1.1-arm64.zip",
-          "sha256": "66a4981de38e415caf71f940d82dbf21daea998951d12915fb9ee7ea9ade559c",
-          "size": 454159
+          "url": "https://github.com/LoganJFord/RustyCleaner/releases/download/v0.1.2/rustycleaner-0.1.2-arm64.zip",
+          "sha256": "a09f83cf18b0139460c33093c5cb69a5ea28a243babd4593b89ef8e9c65cfaf7",
+          "size": 454989
         }
       },
       "uninstall": "--uninstall",
