@@ -1,16 +1,43 @@
-# Builds the zips for a vX.Y.Z tag and attaches them to the release, as the rustyfiles add-on list requires:
+# Builds the zips for a release and attaches them, as the rustyfiles add-on list requires:
 # <id>.exe at the top of the zip, one zip per processor, made by CI from the tag.
 name: release
-# A release published on GitHub (which makes the tag) starts it once; a tag pushed by hand too.
+# Three ways in, one run each:
+# - a push to main that changes the version in Cargo.toml makes the tag v<version> and a pre-release with the zips
+#   (promote it to a release on GitHub once it has been tried on a real PC);
+# - a release published on GitHub by hand (which makes the tag);
+# - a tag pushed by hand.
 on:
   push:
+    branches: [main]
+    paths: [Cargo.toml]
     tags: ["v*"]
   release:
     types: [published]
 permissions:
   contents: write
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      new: ${{ steps.v.outputs.new }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="$GITHUB_REF_NAME"; new=false
+          else
+            tag="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+            if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then new=skip; else new=true; fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          echo "$tag: new=$new"
   build:
+    needs: version
+    if: needs.version.outputs.new != 'skip'
     runs-on: windows-latest
     strategy:
       matrix:
@@ -25,14 +52,32 @@ jobs:
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - shell: pwsh
         run: |
-          $v = "${{ github.ref_name }}".TrimStart("v")
+          $v = "${{ needs.version.outputs.tag }}".TrimStart("v")
           $zip = "rustycleaner-$v-${{ matrix.arch }}.zip"
           Compress-Archive -Path "target/${{ matrix.target }}/release/rustycleaner.exe" -DestinationPath $zip
           $h = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           $size = (Get-Item $zip).Length
           "$zip  sha256 $h  size $size" | Tee-Object -FilePath "$zip.sha256.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.arch }}
+          path: |
+            rustycleaner-*.zip
+            rustycleaner-*.sha256.txt
+  release:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          # (a release this run makes is a pre-release; one that exists keeps its flag)
+          prerelease: ${{ needs.version.outputs.new == 'true' || '' }}
+          generate_release_notes: ${{ needs.version.outputs.new == 'true' || '' }}
           files: |
             rustycleaner-*.zip
             rustycleaner-*.sha256.txt
