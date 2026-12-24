@@ -2,29 +2,29 @@ use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "cleanout 0.1: finds what a program leaves on the computer. Reports only; deletes nothing.\n\n\
-         cleanout list [text]      installed programs, or those whose name contains text\n\
-         cleanout scan <name>      what belongs to the program with that name\n\
-         cleanout scan <name> --json   the same, as JSON"
+        "RustyCleaner 0.1: finds what a program leaves on the computer. Reports only; deletes nothing.\n\n\
+         rustycleaner list [text]      installed programs, or those whose name contains text\n\
+         rustycleaner scan <name>      what belongs to the program with that name\n\
+         rustycleaner scan <name> --json   the same, as JSON"
     );
     ExitCode::from(2)
 }
 
 #[cfg(not(windows))]
 fn main() -> ExitCode {
-    eprintln!("cleanout only knows Windows. Build it for a Windows target.");
+    eprintln!("rustycleaner only knows Windows. Build it for a Windows target.");
     usage()
 }
 
 #[cfg(windows)]
 fn main() -> ExitCode {
-    use cleanout::matching::find_apps;
-    use cleanout::model::Confidence;
+    use rustycleaner::matching::find_apps;
+    use rustycleaner::model::Confidence;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let json = args.iter().any(|a| a == "--json");
     let args: Vec<&str> = args.iter().filter(|a| *a != "--json").map(String::as_str).collect();
-    let apps = cleanout::apps::installed();
+    let apps = rustycleaner::apps::installed();
     match args.as_slice() {
         ["list", rest @ ..] => {
             let query = rest.join(" ");
@@ -46,7 +46,7 @@ fn main() -> ExitCode {
             let app = match hits.as_slice() {
                 [one] => *one,
                 [] => {
-                    eprintln!("No installed program is called \"{query}\". Try: cleanout list {query}");
+                    eprintln!("No installed program is called \"{query}\". Try: rustycleaner list {query}");
                     return ExitCode::FAILURE;
                 }
                 many => {
@@ -57,7 +57,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let report = cleanout::scan::scan(app, &apps);
+            let report = rustycleaner::scan::scan(app, &apps);
             if json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
                 return ExitCode::SUCCESS;

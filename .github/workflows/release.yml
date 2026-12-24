@@ -22,8 +22,8 @@ jobs:
       - shell: pwsh
         run: |
           $v = "${{ github.ref_name }}".TrimStart("v")
-          Compress-Archive -Path "target/${{ matrix.target }}/release/cleanout.exe" -DestinationPath "cleanout-$v-${{ matrix.arch }}.zip"
-          Get-FileHash "cleanout-$v-${{ matrix.arch }}.zip" -Algorithm SHA256 | Format-List
+          Compress-Archive -Path "target/${{ matrix.target }}/release/rustycleaner.exe" -DestinationPath "rustycleaner-$v-${{ matrix.arch }}.zip"
+          Get-FileHash "rustycleaner-$v-${{ matrix.arch }}.zip" -Algorithm SHA256 | Format-List
       - uses: softprops/action-gh-release@v2
         with:
-          files: cleanout-*.zip
+          files: rustycleaner-*.zip

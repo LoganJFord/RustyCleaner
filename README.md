@@ -1,4 +1,4 @@
-# cleanout
+# RustyCleaner
 
 A small Windows tool that finds what an installed program leaves on the computer: its folders, shortcuts,
 registry keys, start-up entries, services and scheduled tasks, with the reason each one was matched.
@@ -6,10 +6,10 @@ registry keys, start-up entries, services and scheduled tasks, with the reason e
 **This version only reports. It deletes nothing.**
 
 ```
-cleanout list                 every installed program
-cleanout list chrome          programs whose name contains "chrome"
-cleanout scan "Google Chrome" what belongs to that program
-cleanout scan "Google Chrome" --json
+rustycleaner list                 every installed program
+rustycleaner list chrome          programs whose name contains "chrome"
+rustycleaner scan "Google Chrome" what belongs to that program
+rustycleaner scan "Google Chrome" --json
 ```
 
 Findings come in three groups:

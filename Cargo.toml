@@ -1,5 +1,5 @@
 [package]
-name = "cleanout"
+name = "rustycleaner"
 version = "0.1.0"
 edition = "2021"
 description = "Finds what an installed Windows program leaves on the computer. This version only reports; it deletes nothing."
