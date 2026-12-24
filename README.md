@@ -48,5 +48,15 @@ Needs Rust. On Windows: `cargo build --release`. From Linux: `rustup target add 
 
 1. Report only. Done.
 2. Uninstall and clean, with everything going to the Recycle Bin and registry keys backed up first. Done.
-3. A window that follows rustyfiles' look (`look.json`). Done, except the see-through materials (Mica, Acrylic, HyperGlass), which draw as solid for now.
-4. Listing as a rustyfiles add-on.
+3. A window that follows rustyfiles' look (`look.json`), its materials included. Done.
+4. Listing as a rustyfiles add-on. `addon-entry.json` is the entry for rustyfiles' `addons.json`; a `vX.Y.Z` tag makes
+   the release zips (`.github/workflows/release.yml`), whose SHA-256 and size go into the entry.
+5. A registry cleaner: orphaned entries across the registry, with the same backups.
+
+## As a rustyfiles add-on
+
+rustyfiles starts it with `--theme <system|light|dark|black> --lang <code>` and `RUSTYFILES_LOOK` pointing at `look.json`;
+without those it looks for `look.json` two folders up and otherwise follows Windows' theme. It keeps nothing outside its
+own folder but `%LOCALAPPDATA%\RustyCleaner` (the backups), which `--uninstall` removes. To try it before it is listed:
+put the zip's URL, SHA-256 and size into a copy of `addon-entry.json` wrapped as `{"addons": [ ... ]}`, and start rustyfiles
+with `RUSTYFILES_ADDONS_MANIFEST=<that file>`, `RUSTYFILES_CONFIG_DIR=<an empty folder>` and `RUSTYFILES_MULTI_INSTANCE=1`.

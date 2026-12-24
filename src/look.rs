@@ -143,10 +143,21 @@ impl Palette {
     }
 }
 
+/// The big surfaces as the file gives them, alpha included: over a
+/// see-through material these are laid over what is behind the window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wash {
+    pub window: Color,
+    pub sidebar: Color,
+    pub content: Color,
+    pub card: Color,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Look {
     pub theme: Theme,
     pub palette: Palette,
+    pub wash: Wash,
     pub font: String,
     pub text_percent: u32,
     pub material: Material,
@@ -156,13 +167,15 @@ pub struct Look {
 
 impl Look {
     pub fn plain(theme: Theme) -> Look {
+        let palette = match theme {
+            Theme::Light => Palette::light(),
+            Theme::Dark => Palette::dark(),
+            Theme::Black => Palette::black(),
+        };
         Look {
             theme,
-            palette: match theme {
-                Theme::Light => Palette::light(),
-                Theme::Dark => Palette::dark(),
-                Theme::Black => Palette::black(),
-            },
+            wash: Wash { window: palette.window, sidebar: palette.sidebar, content: palette.content, card: palette.card },
+            palette,
             font: "Segoe UI Variable Text".into(),
             text_percent: 100,
             material: Material::Solid,
@@ -173,6 +186,18 @@ impl Look {
 
     pub fn dark(&self) -> bool {
         self.theme != Theme::Light
+    }
+
+    /// Whether what is behind the window shows through its surfaces.
+    pub fn see_through(&self) -> bool {
+        self.material != Material::Solid
+    }
+
+    /// The washes for HyperGlass: `surface` (0 to 100, 50 as the file gives them) scales their strength.
+    pub fn glass_wash(&self) -> Wash {
+        let k = self.glass.map(|g| g[4] as f32 / 50.0).unwrap_or(1.0);
+        let scale = |c: Color| Color { a: (c.a * k).clamp(0.0, 1.0), ..c };
+        Wash { window: scale(self.wash.window), sidebar: scale(self.wash.sidebar), content: scale(self.wash.content), card: scale(self.wash.card) }
     }
 
     /// The text size in pixels at 96 dpi.
@@ -254,6 +279,11 @@ impl Look {
         }
         if let Some(a) = Color::parse(&f.accent) {
             p.accent = a.over(base);
+        }
+        for (key, slot) in [("window", &mut look.wash.window), ("sidebar", &mut look.wash.sidebar), ("content", &mut look.wash.content), ("card", &mut look.wash.card)] {
+            if let Some(c) = f.colors.get(key).and_then(|v| Color::parse(v)) {
+                *slot = c;
+            }
         }
         if !f.font.trim().is_empty() {
             look.font = f.font.trim().to_string();
@@ -337,6 +367,9 @@ mod tests {
         assert_eq!(l.palette.accent, Color::rgb(0x29, 0xF7, 0xFF));
         assert_eq!(l.palette.danger, Color::rgb(0xFF, 0x99, 0xA4));
         assert_eq!(l.palette.text.a, 1.0, "translucent colours become opaque");
+        assert!((l.wash.window.a - 0x66 as f32 / 255.0).abs() < 0.01, "but the wash keeps its alpha");
+        assert!(l.see_through());
+        assert!((l.glass_wash().window.a - l.wash.window.a).abs() < 0.01, "surface 50 leaves the wash as it is");
         assert!((l.palette.text.r - 0xF0 as f32 / 255.0).abs() < 0.01);
     }
 

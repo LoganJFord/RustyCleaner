@@ -1,4 +1,5 @@
-# Builds the zip for a vX.Y.Z tag and attaches it to the release, as the rustyfiles add-on list requires.
+# Builds the zips for a vX.Y.Z tag and attaches them to the release, as the rustyfiles add-on list requires:
+# <id>.exe at the top of the zip, one zip per processor, made by CI from the tag.
 name: release
 on:
   push:
@@ -18,12 +19,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup target add ${{ matrix.target }}
-      - run: cargo build --release --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
       - shell: pwsh
         run: |
           $v = "${{ github.ref_name }}".TrimStart("v")
-          Compress-Archive -Path "target/${{ matrix.target }}/release/rustycleaner.exe" -DestinationPath "rustycleaner-$v-${{ matrix.arch }}.zip"
-          Get-FileHash "rustycleaner-$v-${{ matrix.arch }}.zip" -Algorithm SHA256 | Format-List
+          $zip = "rustycleaner-$v-${{ matrix.arch }}.zip"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/rustycleaner.exe" -DestinationPath $zip
+          $h = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $zip).Length
+          "$zip  sha256 $h  size $size" | Tee-Object -FilePath "$zip.sha256.txt"
       - uses: softprops/action-gh-release@v2
         with:
-          files: rustycleaner-*.zip
+          files: |
+            rustycleaner-*.zip
+            rustycleaner-*.sha256.txt

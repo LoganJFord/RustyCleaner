@@ -5,13 +5,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use windows::core::{w, BOOL, PCWSTR};
+use windows::core::{w, Interface, BOOL, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::{D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION};
+use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect};
 use windows_numerics::Vector2;
 use windows::Win32::Security::*;
@@ -23,7 +28,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::clean::{Cleaner, Done};
-use crate::look::{theme_arg, Color, Look, Theme};
+use crate::look::{theme_arg, Color, Look, Material, Theme, Wash};
 use crate::model::{App, Confidence, Finding, Report};
 
 const WM_WORKER: u32 = WM_APP + 1;
@@ -109,9 +114,21 @@ struct Fonts {
     heading: IDWriteTextFormat,
 }
 
-struct Gfx {
-    rt: ID2D1HwndRenderTarget,
-    brush: ID2D1SolidColorBrush,
+/// The devices behind a see-through window: Direct3D for the swap chain,
+/// Direct2D on it, DirectComposition to show it. Made before the window.
+struct CompDevice {
+    d3d: ID3D11Device,
+    dxgi: IDXGIDevice,
+    d2d_device: ID2D1Device,
+    dcomp: IDCompositionDevice,
+}
+
+enum Gfx {
+    /// Plain: Direct2D straight onto the window, opaque. Also the fallback.
+    Hwnd { rt: ID2D1HwndRenderTarget, brush: ID2D1SolidColorBrush },
+    /// A swap chain with alpha, composed by DirectComposition: the window's
+    /// material (or HyperGlass) shows through wherever the drawing is translucent.
+    Comp { ctx: ID2D1DeviceContext, swap: IDXGISwapChain1, _target: IDCompositionTarget, _visual: IDCompositionVisual, brush: ID2D1SolidColorBrush },
 }
 
 struct State {
@@ -122,7 +139,11 @@ struct State {
     scale: f32,
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
+    comp: Option<CompDevice>,
     gfx: Option<Gfx>,
+    glass_on: bool,
+    glass_running: bool,
+    glass_failed: bool,
     fonts: Option<Fonts>,
     apps: Vec<App>,
     filtered: Vec<usize>,
@@ -173,6 +194,8 @@ pub fn run(args: &[String]) -> i32 {
             .and_then(Look::load)
             .unwrap_or_else(|| Look::plain(theme_arg(args).unwrap_or_else(system_theme)));
 
+        let comp = comp_device(&d2d);
+        let ex_style = if comp.is_some() { WS_EX_NOREDIRECTIONBITMAP } else { WINDOW_EX_STYLE::default() };
         let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
@@ -193,7 +216,11 @@ pub fn run(args: &[String]) -> i32 {
             scale: dpi,
             d2d,
             dwrite,
+            comp,
             gfx: None,
+            glass_on: false,
+            glass_running: false,
+            glass_failed: false,
             fonts: None,
             apps: Vec::new(),
             filtered: Vec::new(),
@@ -218,7 +245,7 @@ pub fn run(args: &[String]) -> i32 {
             inbox: Arc::new(Mutex::new(Vec::new())),
         });
         let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
+            ex_style,
             w!("RustyCleanerWindow"),
             w!("RustyCleaner"),
             WS_OVERLAPPEDWINDOW,
@@ -233,6 +260,11 @@ pub fn run(args: &[String]) -> i32 {
         );
         let Ok(hwnd) = hwnd else { return message_box("RustyCleaner could not open its window.") };
         let _ = ShowWindow(hwnd, SW_SHOW);
+        if let Some(s) = state_of(hwnd) {
+            if s.glass_on {
+                rf_glass::shown(hwnd.0 as isize);
+            }
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -241,6 +273,41 @@ pub fn run(args: &[String]) -> i32 {
         }
         msg.wParam.0 as i32
     }
+}
+
+/// Direct3D (the GPU, else the WARP software renderer), Direct2D on it and
+/// DirectComposition. None on a Windows without them: the window is then opaque.
+fn comp_device(d2d: &ID2D1Factory) -> Option<CompDevice> {
+    unsafe {
+        let mut d3d: Option<ID3D11Device> = None;
+        for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+            if D3D11CreateDevice(None, driver, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None).is_ok() && d3d.is_some() {
+                break;
+            }
+            d3d = None;
+        }
+        let d3d = d3d?;
+        let dxgi: IDXGIDevice = d3d.cast().ok()?;
+        let f1: ID2D1Factory1 = d2d.cast().ok()?;
+        let d2d_device = f1.CreateDevice(&dxgi).ok()?;
+        let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi).ok()?;
+        Some(CompDevice { d3d, dxgi, d2d_device, dcomp })
+    }
+}
+
+/// Points the Direct2D context at the swap chain's back buffer.
+unsafe fn bind_target(ctx: &ID2D1DeviceContext, swap: &IDXGISwapChain1) -> Option<()> {
+    let surface: IDXGISurface = swap.GetBuffer(0).ok()?;
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        colorContext: std::mem::ManuallyDrop::new(None),
+    };
+    let bitmap = ctx.CreateBitmapFromDxgiSurface(&surface, Some(&props)).ok()?;
+    ctx.SetTarget(&bitmap);
+    Some(())
 }
 
 fn message_box(text: &str) -> i32 {
@@ -303,9 +370,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_SIZE => {
-            if let Some(g) = &s.gfx {
-                let size = D2D_SIZE_U { width: (lparam.0 & 0xFFFF) as u32, height: ((lparam.0 >> 16) & 0xFFFF) as u32 };
-                let _ = g.rt.Resize(&size);
+            let (w, h) = ((lparam.0 & 0xFFFF) as u32, ((lparam.0 >> 16) & 0xFFFF) as u32);
+            let ok = match &s.gfx {
+                Some(Gfx::Hwnd { rt, .. }) => rt.Resize(&D2D_SIZE_U { width: w, height: h }).is_ok(),
+                Some(Gfx::Comp { ctx, swap, .. }) if w > 0 && h > 0 => {
+                    ctx.SetTarget(None::<&ID2D1Image>);
+                    swap.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)).is_ok() && bind_target(ctx, swap).is_some()
+                }
+                _ => true,
+            };
+            if !ok {
+                s.gfx = None;
             }
             s.repaint();
             LRESULT(0)
@@ -418,6 +493,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER => {
             if wparam.0 == TIMER_LOOK {
                 s.check_look();
+                s.check_glass();
             }
             LRESULT(0)
         }
@@ -426,6 +502,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_DESTROY => {
+            if s.glass_on {
+                rf_glass::detach(hwnd.0 as isize);
+                s.glass_on = false;
+            }
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -441,6 +521,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 impl State {
     fn on_create(&mut self) {
         self.apply_title_bar();
+        self.apply_material();
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_LOOK, 1000, None);
         }
@@ -464,6 +545,87 @@ impl State {
         }
     }
 
+    /// The material in use: what the file says, if this Windows can show it.
+    fn material(&self) -> Material {
+        match self.look.material {
+            _ if self.comp.is_none() => Material::Solid,
+            Material::Glass if self.glass_failed => Material::Acrylic,
+            m => m,
+        }
+    }
+
+    /// Puts the window's material on: Mica, Mica Alt or Acrylic through DWM,
+    /// HyperGlass through rustyfiles' engine (Acrylic while it starts).
+    fn apply_material(&mut self) {
+        let m = self.material();
+        let hwnd = self.hwnd.0 as isize;
+        if m == Material::Glass {
+            if self.glass_on {
+                rf_glass::set_dark(hwnd, self.look.dark());
+            } else {
+                self.glass_on = rf_glass::attach(hwnd, self.look.dark());
+                self.glass_running = false;
+            }
+            if let Some(g) = self.look.glass {
+                rf_glass::set_look(rf_glass::LookParams { frost: g[0] as f32, tint: g[1] as f32, refraction: g[2] as f32, saturation: g[3] as f32 });
+            }
+        } else if self.glass_on {
+            rf_glass::detach(hwnd);
+            self.glass_on = false;
+            self.glass_running = false;
+        }
+        let backdrop = match m {
+            Material::Mica => DWMSBT_MAINWINDOW,
+            Material::MicaAlt => DWMSBT_TABBEDWINDOW,
+            Material::Acrylic => DWMSBT_TRANSIENTWINDOW,
+            Material::Glass if self.glass_running => DWMSBT_NONE,
+            Material::Glass => DWMSBT_TRANSIENTWINDOW,
+            Material::Solid => DWMSBT_NONE,
+        };
+        unsafe {
+            let d = if m == Material::Solid { 0 } else { -1 };
+            let margins = MARGINS { cxLeftWidth: d, cxRightWidth: d, cyTopHeight: d, cyBottomHeight: d };
+            let _ = DwmExtendFrameIntoClientArea(self.hwnd, &margins);
+            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop as *const _ as *const _, 4);
+        }
+    }
+
+    /// Follows the glass engine: Acrylic until it runs, Acrylic again if it fails.
+    fn check_glass(&mut self) {
+        if !self.glass_on {
+            return;
+        }
+        match rf_glass::state(self.hwnd.0 as isize) {
+            rf_glass::GlassState::Running if !self.glass_running => {
+                self.glass_running = true;
+                self.apply_material();
+                self.repaint();
+            }
+            rf_glass::GlassState::Failed(_) | rf_glass::GlassState::Off => {
+                self.glass_on = false;
+                self.glass_running = false;
+                self.glass_failed = true;
+                self.apply_material();
+                self.repaint();
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the window is see-through, and the colours of its big surfaces.
+    fn surfaces(&self) -> (bool, Wash) {
+        let p = &self.look.palette;
+        let opaque = Wash { window: p.window, sidebar: p.sidebar, content: p.content, card: p.card };
+        if !matches!(self.gfx, Some(Gfx::Comp { .. })) {
+            return (false, opaque);
+        }
+        match self.material() {
+            Material::Solid => (false, opaque),
+            Material::Glass if self.glass_running => (true, self.look.glass_wash()),
+            _ => (true, self.look.wash),
+        }
+    }
+
     fn repaint(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -483,6 +645,7 @@ impl State {
                 self.look = look;
                 self.fonts = None;
                 self.apply_title_bar();
+                self.apply_material();
                 self.repaint();
             }
         }
@@ -665,7 +828,48 @@ impl State {
 
     // ----- drawing -----
 
+    fn make_comp_gfx(&self) -> Option<Gfx> {
+        let dev = self.comp.as_ref()?;
+        let c = self.client();
+        unsafe {
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: c.w.max(1.0) as u32,
+                Height: c.h.max(1.0) as u32,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: BOOL(0),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            let adapter = dev.dxgi.GetAdapter().ok()?;
+            let factory: IDXGIFactory2 = adapter.GetParent().ok()?;
+            let swap = factory.CreateSwapChainForComposition(&dev.d3d, &desc, None).ok()?;
+            let ctx = dev.d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE).ok()?;
+            bind_target(&ctx, &swap)?;
+            // topmost: composed above the glass engine's own target on this window
+            let target = dev.dcomp.CreateTargetForHwnd(self.hwnd, true).ok()?;
+            let visual = dev.dcomp.CreateVisual().ok()?;
+            visual.SetContent(&swap).ok()?;
+            target.SetRoot(&visual).ok()?;
+            dev.dcomp.Commit().ok()?;
+            let brush = ctx.CreateSolidColorBrush(&d2d(self.look.palette.text), None).ok()?;
+            Some(Gfx::Comp { ctx, swap, _target: target, _visual: visual, brush })
+        }
+    }
+
     fn ensure_gfx(&mut self) -> bool {
+        if self.gfx.is_none() && self.comp.is_some() {
+            self.gfx = self.make_comp_gfx();
+            if self.gfx.is_none() {
+                // No see-through window on this machine: opaque from here on.
+                self.comp = None;
+                self.apply_material();
+            }
+        }
         if self.gfx.is_none() {
             let c = self.client();
             let props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -684,7 +888,7 @@ impl State {
                 Err(_) => return false,
             };
             let Ok(brush) = (unsafe { rt.CreateSolidColorBrush(&d2d(self.look.palette.text), None) }) else { return false };
-            self.gfx = Some(Gfx { rt, brush });
+            self.gfx = Some(Gfx::Hwnd { rt, brush });
         }
         if self.fonts.is_none() {
             self.fonts = self.make_fonts();
@@ -749,7 +953,13 @@ impl State {
         let result = {
             let mut p = Painter::new(self);
             p.draw_all();
-            unsafe { p.rt.EndDraw(None, None) }
+            unsafe {
+                let r = p.rt.EndDraw(None, None);
+                match &p.swap {
+                    Some(swap) if r.is_ok() => swap.Present(1, DXGI_PRESENT(0)).ok(),
+                    _ => r,
+                }
+            }
         };
         if result.is_err() {
             self.gfx = None;
@@ -793,7 +1003,8 @@ fn size_text(bytes: Option<u64>) -> String {
 /// One frame. Borrows the state's graphics and palette, collects hit areas.
 struct Painter<'a> {
     s: &'a mut State,
-    rt: ID2D1HwndRenderTarget,
+    rt: ID2D1RenderTarget,
+    swap: Option<IDXGISwapChain1>,
     brush: ID2D1SolidColorBrush,
     fonts: Fonts,
     sc: f32,
@@ -801,8 +1012,10 @@ struct Painter<'a> {
 
 impl<'a> Painter<'a> {
     fn new(s: &'a mut State) -> Painter<'a> {
-        let g = s.gfx.as_ref().unwrap();
-        let (rt, brush) = (g.rt.clone(), g.brush.clone());
+        let (rt, swap, brush): (ID2D1RenderTarget, Option<IDXGISwapChain1>, ID2D1SolidColorBrush) = match s.gfx.as_ref().unwrap() {
+            Gfx::Hwnd { rt, brush } => (rt.cast().unwrap(), None, brush.clone()),
+            Gfx::Comp { ctx, swap, brush, .. } => (ctx.cast().unwrap(), Some(swap.clone()), brush.clone()),
+        };
         let f = s.fonts.as_ref().unwrap();
         let fonts = Fonts {
             regular: f.regular.clone(),
@@ -816,7 +1029,7 @@ impl<'a> Painter<'a> {
         };
         let sc = s.scale;
         unsafe { rt.BeginDraw() };
-        Painter { s, rt, brush, fonts, sc }
+        Painter { s, rt, swap, brush, fonts, sc }
     }
 
     fn fill(&self, r: Rect, c: Color) {
@@ -913,7 +1126,15 @@ impl<'a> Painter<'a> {
         let c = self.s.client();
         let sc = self.sc;
         let m = 16.0 * sc;
-        unsafe { self.rt.Clear(Some(&d2d(p.window))) };
+        let (see_through, wash) = self.s.surfaces();
+        unsafe {
+            if see_through {
+                self.rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                self.fill(c, wash.window);
+            } else {
+                self.rt.Clear(Some(&d2d(wash.window)));
+            }
+        }
 
         // Header: title, search, administrator link.
         let header = Rect::new(m, 0.0, c.w - 2.0 * m, 64.0 * sc);
@@ -938,14 +1159,14 @@ impl<'a> Painter<'a> {
         }
 
         let (list, detail) = self.s.panes();
-        self.draw_list(list, &p);
-        self.draw_detail(detail, &p);
+        self.draw_list(list, &p, wash.content);
+        self.draw_detail(detail, &p, wash.card);
     }
 
-    fn draw_list(&mut self, list: Rect, p: &crate::look::Palette) {
+    fn draw_list(&mut self, list: Rect, p: &crate::look::Palette, bg: Color) {
         let sc = self.sc;
         let radius = 8.0 * sc;
-        self.round(list, radius, p.content);
+        self.round(list, radius, bg);
         self.outline(list, radius, p.border);
         self.clip(list.inset(1.0));
         let row_h = self.s.row_h();
@@ -985,10 +1206,10 @@ impl<'a> Painter<'a> {
         self.unclip();
     }
 
-    fn draw_detail(&mut self, d: Rect, p: &crate::look::Palette) {
+    fn draw_detail(&mut self, d: Rect, p: &crate::look::Palette, bg: Color) {
         let sc = self.sc;
         let radius = 8.0 * sc;
-        self.round(d, radius, p.card);
+        self.round(d, radius, bg);
         self.outline(d, radius, p.border);
         let pad = 20.0 * sc;
         let bar_h = 64.0 * sc;
