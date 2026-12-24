@@ -1,11 +1,12 @@
 # Builds the zips for a vX.Y.Z tag and attaches them to the release, as the rustyfiles add-on list requires:
 # <id>.exe at the top of the zip, one zip per processor, made by CI from the tag.
 name: release
+# A release published on GitHub (which makes the tag) starts it once; a tag pushed by hand too.
 on:
   push:
     tags: ["v*"]
   release:
-    types: [created, published]
+    types: [published]
 permissions:
   contents: write
 jobs:
