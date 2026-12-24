@@ -7,6 +7,7 @@ pub mod matching;
 pub mod win;
 pub mod look;
 pub mod model;
+pub mod registry;
 
 #[cfg(windows)]
 pub mod apps;

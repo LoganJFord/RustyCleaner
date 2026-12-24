@@ -19,6 +19,8 @@ rustycleaner clean "Google Chrome" runs its uninstaller, scans again, shows what
     --yes                 don't ask
     --all                 also remove the "check first" group
     --skip-uninstaller    only remove leftovers
+rustycleaner registry              registry entries pointing at programs and files that are gone
+rustycleaner registry --clean      removes them, after a backup of each key (--yes, --all as above)
 rustycleaner --uninstall           removes RustyCleaner's own data (the backups)
 ```
 
@@ -51,7 +53,7 @@ Needs Rust. On Windows: `cargo build --release`. From Linux: `rustup target add 
 3. A window that follows rustyfiles' look (`look.json`), its materials included. Done.
 4. Listing as a rustyfiles add-on. `addon-entry.json` is the entry for rustyfiles' `addons.json`; a `vX.Y.Z` tag makes
    the release zips (`.github/workflows/release.yml`), whose SHA-256 and size go into the entry.
-5. A registry cleaner: orphaned entries across the registry, with the same backups.
+5. A registry cleaner: orphaned entries across the registry, with the same backups. Done: the Registry page, and `rustycleaner registry`.
 
 ## As a rustyfiles add-on
 

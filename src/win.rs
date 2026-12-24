@@ -47,6 +47,7 @@ pub struct Hive {
 
 pub const HKLM: Hive = Hive { key: HKEY_LOCAL_MACHINE, name: "HKEY_LOCAL_MACHINE" };
 pub const HKCU: Hive = Hive { key: HKEY_CURRENT_USER, name: "HKEY_CURRENT_USER" };
+pub const HKCR: Hive = Hive { key: HKEY_CLASSES_ROOT, name: "HKEY_CLASSES_ROOT" };
 
 /// Opens a key for reading; `wow64` picks the 64-bit or 32-bit view.
 pub fn open(hive: Hive, path: &str, wow64: bool) -> Option<RegKey> {

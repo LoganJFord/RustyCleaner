@@ -77,6 +77,10 @@ impl Rect {
 enum Action {
     Select(usize),
     Toggle(usize),
+    Page(Page),
+    RegScan,
+    RegClean,
+    RegFilter(Option<String>),
     Clean { skip_uninstaller: bool },
     Elevate,
     OpenBackups,
@@ -89,8 +93,15 @@ struct Hit {
     action: Action,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Programs,
+    Registry,
+}
+
 enum Msg {
     Apps(Vec<App>),
+    Registry(Vec<Finding>),
     Scanned(Report),
     Cleaned(Vec<Done>, PathBuf),
 }
@@ -151,6 +162,11 @@ struct State {
     selected: Option<usize>,
     report: Option<Report>,
     checked: Vec<bool>,
+    page: Page,
+    reg_findings: Vec<Finding>,
+    reg_checked: Vec<bool>,
+    reg_filter: Option<String>,
+    reg_scanned: bool,
     phase: Phase,
     done: Vec<Done>,
     backup_dir: Option<PathBuf>,
@@ -228,6 +244,11 @@ pub fn run(args: &[String]) -> i32 {
             selected: None,
             report: None,
             checked: Vec::new(),
+            page: Page::Programs,
+            reg_findings: Vec::new(),
+            reg_checked: Vec::new(),
+            reg_filter: None,
+            reg_scanned: false,
             phase: Phase::Idle,
             done: Vec::new(),
             backup_dir: None,
@@ -664,6 +685,21 @@ impl State {
                     }
                     self.filter();
                 }
+                Msg::Registry(findings) => {
+                    if self.phase == Phase::Scanning && self.page == Page::Registry {
+                        let gone = findings.iter().filter(|f| f.confidence != Confidence::Check).count();
+                        self.status = if findings.is_empty() {
+                            "Nothing found: every checked entry points at something that exists.".into()
+                        } else {
+                            format!("{gone} entries point at something that is gone, {} to check. Untick anything you want to keep.", findings.len() - gone)
+                        };
+                        self.reg_checked = findings.iter().map(|f| f.confidence != Confidence::Check).collect();
+                        self.reg_findings = findings;
+                        self.reg_scanned = true;
+                        self.phase = Phase::Idle;
+                        self.detail_scroll = 0.0;
+                    }
+                }
                 Msg::Scanned(report) => {
                     if self.phase == Phase::Scanning {
                         self.checked = report.findings.iter().map(|f| f.confidence != Confidence::Check).collect();
@@ -694,6 +730,34 @@ impl State {
         self.repaint();
     }
 
+    /// The registry findings' categories (the part of the reason before the colon), with counts.
+    fn reg_categories(&self) -> Vec<(String, usize)> {
+        let mut cats: Vec<(String, usize)> = Vec::new();
+        for f in &self.reg_findings {
+            let c = f.reason.split(':').next().unwrap_or("Other").to_string();
+            match cats.iter_mut().find(|(n, _)| *n == c) {
+                Some((_, n)) => *n += 1,
+                None => cats.push((c, 1)),
+            }
+        }
+        cats.sort();
+        cats
+    }
+
+    fn reg_category_of(f: &Finding) -> &str {
+        f.reason.split(':').next().unwrap_or("Other")
+    }
+
+    fn start_registry_scan(&mut self) {
+        self.phase = Phase::Scanning;
+        self.confirm = None;
+        self.done.clear();
+        self.status = "Reading the registry...".into();
+        let inbox = self.inbox.clone();
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || post(&inbox, hwnd, Msg::Registry(crate::registry::scan())));
+    }
+
     fn filter(&mut self) {
         let q = self.query.to_lowercase();
         self.filtered = (0..self.apps.len()).filter(|&i| q.is_empty() || self.apps[i].name.to_lowercase().contains(&q)).collect();
@@ -708,7 +772,8 @@ impl State {
         let (list, detail) = self.panes();
         let step = 48.0 * self.scale * delta;
         if list.contains(x, y) {
-            let max = (self.filtered.len() as f32 * self.row_h() - list.h + 8.0 * self.scale).max(0.0);
+            let rows = if self.page == Page::Registry { self.reg_categories().len() + 1 } else { self.filtered.len() };
+            let max = (rows as f32 * self.row_h() - list.h + 8.0 * self.scale).max(0.0);
             self.list_scroll = (self.list_scroll - step).clamp(0.0, max);
         } else if detail.contains(x, y) {
             let max = (self.detail_height - detail.h).max(0.0);
@@ -739,10 +804,65 @@ impl State {
                 });
             }
             Action::Toggle(i) => {
-                if let Some(c) = self.checked.get_mut(i) {
+                let list = if self.page == Page::Registry { &mut self.reg_checked } else { &mut self.checked };
+                if let Some(c) = list.get_mut(i) {
                     *c = !*c;
                 }
                 self.confirm = None;
+            }
+            Action::Page(page) => {
+                if self.phase == Phase::Cleaning || page == self.page {
+                    return;
+                }
+                self.page = page;
+                self.confirm = None;
+                self.done.clear();
+                self.detail_scroll = 0.0;
+                self.list_scroll = 0.0;
+                if self.phase == Phase::Done || self.phase == Phase::Scanning {
+                    self.phase = Phase::Idle;
+                }
+                match page {
+                    Page::Registry if !self.reg_scanned => self.start_registry_scan(),
+                    Page::Registry => self.status = format!("{} entries found. Scan again to look afresh.", self.reg_findings.len()),
+                    Page::Programs => self.status = format!("{} programs installed. Pick one to see what it leaves behind.", self.apps.len()),
+                }
+            }
+            Action::RegScan => {
+                if self.phase == Phase::Idle {
+                    self.start_registry_scan();
+                }
+            }
+            Action::RegFilter(cat) => {
+                self.reg_filter = cat;
+                self.detail_scroll = 0.0;
+            }
+            Action::RegClean => {
+                if self.confirm != Some(true) {
+                    self.confirm = Some(true);
+                    return;
+                }
+                self.confirm = None;
+                let chosen: Vec<Finding> = self.reg_findings.iter().zip(&self.reg_checked).filter(|(_, &c)| c).map(|(f, _)| f.clone()).collect();
+                if chosen.is_empty() {
+                    return;
+                }
+                self.phase = Phase::Cleaning;
+                self.status = "Backing up and removing...".into();
+                self.reg_scanned = false; // the list is stale once something went
+                let inbox = self.inbox.clone();
+                let hwnd = self.hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    let app = App { name: "Registry".into(), ..App::default() };
+                    let (done, dir) = match Cleaner::new(&app) {
+                        Ok(mut c) => {
+                            c.remove(&chosen);
+                            (c.done, c.backup_dir)
+                        }
+                        Err(e) => (vec![Done { finding: chosen[0].clone(), ok: false, detail: e }], PathBuf::new()),
+                    };
+                    post(&inbox, hwnd, Msg::Cleaned(done, dir));
+                });
             }
             Action::Clean { skip_uninstaller } => {
                 if self.confirm != Some(skip_uninstaller) {
@@ -792,9 +912,13 @@ impl State {
             Action::Back => {
                 self.phase = Phase::Idle;
                 self.done.clear();
-                self.report = None;
-                self.selected = None;
-                self.status = format!("{} programs installed.", self.apps.len());
+                if self.page == Page::Registry {
+                    self.start_registry_scan();
+                } else {
+                    self.report = None;
+                    self.selected = None;
+                    self.status = format!("{} programs installed.", self.apps.len());
+                }
             }
             Action::Search => {}
         }
@@ -1140,16 +1264,34 @@ impl<'a> Painter<'a> {
         let header = Rect::new(m, 0.0, c.w - 2.0 * m, 64.0 * sc);
         self.text("RustyCleaner", &self.fonts.title, Rect::new(header.x, header.y, 200.0 * sc, header.h), p.text);
         let title_w = self.s.text_width("RustyCleaner", &self.fonts.title);
-        let search = Rect::new(header.x + title_w + 24.0 * sc, header.y + 16.0 * sc, (300.0 * sc).min(c.w * 0.35), 32.0 * sc);
-        self.hit(search, Action::Search);
-        self.round(search, 6.0 * sc, p.content);
-        self.outline(search, 6.0 * sc, if self.s.query.is_empty() { p.border } else { p.accent });
-        let inner = Rect::new(search.x + 10.0 * sc, search.y, search.w - 20.0 * sc, search.h);
-        if self.s.query.is_empty() {
-            self.text("Type to search programs", &self.fonts.regular, inner, p.text_tertiary);
-        } else {
-            let q = format!("{}_", self.s.query);
-            self.text(&q, &self.fonts.regular, inner, p.text);
+        // The two pages, as tabs.
+        let mut tx = header.x + title_w + 28.0 * sc;
+        for (label, page) in [("Programs", Page::Programs), ("Registry", Page::Registry)] {
+            let w = self.s.text_width(label, &self.fonts.semibold) + 20.0 * sc;
+            let r = Rect::new(tx, header.y + 14.0 * sc, w, 36.0 * sc);
+            let active = self.s.page == page;
+            let hover = self.hit(r, Action::Page(page));
+            if hover && !active {
+                self.round(r, 6.0 * sc, p.hover);
+            }
+            self.text(label, &self.fonts.semibold, Rect::new(r.x + 10.0 * sc, r.y, r.w, r.h), if active { p.text } else { p.text_secondary });
+            if active {
+                self.round(Rect::new(r.x + 10.0 * sc, r.bottom() - 3.0 * sc, r.w - 20.0 * sc, 3.0 * sc), 1.5 * sc, p.accent);
+            }
+            tx += w + 4.0 * sc;
+        }
+        if self.s.page == Page::Programs {
+            let search = Rect::new(tx + 16.0 * sc, header.y + 16.0 * sc, (280.0 * sc).min(c.w * 0.3), 32.0 * sc);
+            self.hit(search, Action::Search);
+            self.round(search, 6.0 * sc, wash.content);
+            self.outline(search, 6.0 * sc, if self.s.query.is_empty() { p.border } else { p.accent });
+            let inner = Rect::new(search.x + 10.0 * sc, search.y, search.w - 20.0 * sc, search.h);
+            if self.s.query.is_empty() {
+                self.text("Type to search programs", &self.fonts.regular, inner, p.text_tertiary);
+            } else {
+                let q = format!("{}_", self.s.query);
+                self.text(&q, &self.fonts.regular, inner, p.text);
+            }
         }
         if !self.s.elevated {
             let label = "Run as administrator";
@@ -1159,8 +1301,13 @@ impl<'a> Painter<'a> {
         }
 
         let (list, detail) = self.s.panes();
-        self.draw_list(list, &p, wash.content);
-        self.draw_detail(detail, &p, wash.card);
+        if self.s.page == Page::Registry {
+            self.draw_categories(list, &p, wash.content);
+            self.draw_registry(detail, &p, wash.card);
+        } else {
+            self.draw_list(list, &p, wash.content);
+            self.draw_detail(detail, &p, wash.card);
+        }
     }
 
     fn draw_list(&mut self, list: Rect, p: &crate::look::Palette, bg: Color) {
@@ -1255,26 +1402,7 @@ impl<'a> Painter<'a> {
             }
             Phase::Done => {
                 let done = std::mem::take(&mut self.s.done);
-                for dn in &done {
-                    let r = Rect::new(x, y, w, row_h);
-                    let m = Rect::new(r.x, r.y + r.h * 0.27 - 8.0 * sc, 16.0 * sc, 16.0 * sc);
-                    if dn.ok {
-                        self.line(m.x + m.w * 0.15, m.y + m.h * 0.55, m.x + m.w * 0.4, m.y + m.h * 0.8, 2.0 * sc, p.accent);
-                        self.line(m.x + m.w * 0.4, m.y + m.h * 0.8, m.x + m.w * 0.9, m.y + m.h * 0.2, 2.0 * sc, p.accent);
-                    } else {
-                        self.line(m.x + m.w * 0.2, m.y + m.h * 0.2, m.x + m.w * 0.8, m.y + m.h * 0.8, 2.0 * sc, p.danger);
-                        self.line(m.x + m.w * 0.8, m.y + m.h * 0.2, m.x + m.w * 0.2, m.y + m.h * 0.8, 2.0 * sc, p.danger);
-                    }
-                    let kind = dn.finding.kind.label();
-                    self.text(kind, &self.fonts.small, Rect::new(r.x + 24.0 * sc, r.y, 110.0 * sc, r.h * 0.55), p.text_secondary);
-                    let mut loc = dn.finding.location.clone();
-                    if let Some(v) = &dn.finding.value {
-                        loc.push_str(&format!("  ·  {v}"));
-                    }
-                    self.text(&loc, &self.fonts.regular, Rect::new(r.x + 136.0 * sc, r.y, r.w - 136.0 * sc, r.h * 0.55), p.text);
-                    self.text(&dn.detail, &self.fonts.small, Rect::new(r.x + 24.0 * sc, r.y + r.h * 0.5, r.w - 24.0 * sc, r.h * 0.45), if dn.ok { p.text_tertiary } else { p.danger });
-                    y += row_h;
-                }
+                y = self.done_rows(&done, x, y, w, p);
                 self.s.done = done;
             }
             _ => {
@@ -1284,46 +1412,19 @@ impl<'a> Painter<'a> {
                         self.text("Nothing found beyond the uninstall entry.", &self.fonts.regular, Rect::new(x, y, w, row_h), p.text_secondary);
                         y += row_h;
                     }
-                    for (conf, title) in [
+                    let groups = [
                         (Confidence::Certain, "Certainly this program's"),
                         (Confidence::Likely, "Very likely this program's"),
                         (Confidence::Check, "Check before removing"),
-                    ] {
+                    ]
+                    .into_iter()
+                    .map(|(conf, title)| {
                         let idxs: Vec<usize> = report.findings.iter().enumerate().filter(|(_, f)| f.confidence == conf).map(|(i, _)| i).collect();
-                        if idxs.is_empty() {
-                            continue;
-                        }
-                        y += 6.0 * sc;
-                        let head = format!("{title}  ({})", idxs.len());
-                        self.text(&head, &self.fonts.semibold, Rect::new(x, y, w, 24.0 * sc), if conf == Confidence::Check { p.danger } else { p.text });
-                        y += 26.0 * sc;
-                        self.line(x, y, x + w, y, 1.0, p.divider);
-                        y += 2.0 * sc;
-                        for i in idxs {
-                            let f = &report.findings[i];
-                            let r = Rect::new(x, y, w, row_h);
-                            let hover = self.hit(r, Action::Toggle(i));
-                            if hover {
-                                self.round(Rect::new(r.x - 8.0 * sc, r.y, r.w + 16.0 * sc, r.h), 4.0 * sc, p.hover);
-                            }
-                            let cb = 16.0 * sc;
-                            self.checkbox(Rect::new(r.x, r.y + (r.h - cb) / 2.0, cb, cb), self.s.checked.get(i).copied().unwrap_or(false));
-                            let tx = r.x + cb + 12.0 * sc;
-                            self.text(f.kind.label(), &self.fonts.small, Rect::new(tx, r.y, 104.0 * sc, r.h * 0.55), p.text_secondary);
-                            let size = size_text(f.size_bytes);
-                            let size_w = if size.is_empty() { 0.0 } else { 80.0 * sc };
-                            let mut loc = f.location.clone();
-                            if let Some(v) = &f.value {
-                                loc.push_str(&format!("  ·  value \"{v}\""));
-                            }
-                            self.text(&loc, &self.fonts.regular, Rect::new(tx + 108.0 * sc, r.y, r.w - (tx - r.x) - 108.0 * sc - size_w, r.h * 0.55), p.text);
-                            if size_w > 0.0 {
-                                self.text(&size, &self.fonts.small_right, Rect::new(r.right() - size_w, r.y, size_w, r.h * 0.55), p.text_secondary);
-                            }
-                            self.text(&f.reason, &self.fonts.small, Rect::new(tx, r.y + r.h * 0.5, r.w - (tx - r.x), r.h * 0.45), p.text_tertiary);
-                            y += row_h;
-                        }
-                    }
+                        (title.to_string(), idxs, conf == Confidence::Check)
+                    })
+                    .collect();
+                    let checked = self.s.checked.clone();
+                    y = self.findings_rows(&report.findings, &checked, groups, x, y, w, p);
                     for n in &report.notes {
                         y += 8.0 * sc;
                         self.text(n, &self.fonts.small, Rect::new(x, y, w, 20.0 * sc), p.text_tertiary);
@@ -1337,6 +1438,156 @@ impl<'a> Painter<'a> {
         self.draw_status(d, bar_h, p);
     }
 
+    /// Rows of findings with checkboxes, in titled groups. Returns the y below them.
+    #[allow(clippy::too_many_arguments)]
+    fn findings_rows(&mut self, findings: &[Finding], checked: &[bool], groups: Vec<(String, Vec<usize>, bool)>, x: f32, mut y: f32, w: f32, p: &crate::look::Palette) -> f32 {
+        let sc = self.sc;
+        let row_h = (self.s.look.text_px() * 3.2 * sc).round();
+        for (title, idxs, danger) in groups {
+            if idxs.is_empty() {
+                continue;
+            }
+            y += 6.0 * sc;
+            let head = format!("{title}  ({})", idxs.len());
+            self.text(&head, &self.fonts.semibold, Rect::new(x, y, w, 24.0 * sc), if danger { p.danger } else { p.text });
+            y += 26.0 * sc;
+            self.line(x, y, x + w, y, 1.0, p.divider);
+            y += 2.0 * sc;
+            for i in idxs {
+                let f = &findings[i];
+                let r = Rect::new(x, y, w, row_h);
+                let hover = self.hit(r, Action::Toggle(i));
+                if hover {
+                    self.round(Rect::new(r.x - 8.0 * sc, r.y, r.w + 16.0 * sc, r.h), 4.0 * sc, p.hover);
+                }
+                let cb = 16.0 * sc;
+                self.checkbox(Rect::new(r.x, r.y + (r.h - cb) / 2.0, cb, cb), checked.get(i).copied().unwrap_or(false));
+                let tx = r.x + cb + 12.0 * sc;
+                self.text(f.kind.label(), &self.fonts.small, Rect::new(tx, r.y, 104.0 * sc, r.h * 0.55), p.text_secondary);
+                let size = size_text(f.size_bytes);
+                let size_w = if size.is_empty() { 0.0 } else { 80.0 * sc };
+                let mut loc = f.location.clone();
+                if let Some(v) = &f.value {
+                    loc.push_str(&format!("  ·  value \"{v}\""));
+                }
+                self.text(&loc, &self.fonts.regular, Rect::new(tx + 108.0 * sc, r.y, r.w - (tx - r.x) - 108.0 * sc - size_w, r.h * 0.55), p.text);
+                if size_w > 0.0 {
+                    self.text(&size, &self.fonts.small_right, Rect::new(r.right() - size_w, r.y, size_w, r.h * 0.55), p.text_secondary);
+                }
+                self.text(&f.reason, &self.fonts.small, Rect::new(tx, r.y + r.h * 0.5, r.w - (tx - r.x), r.h * 0.45), p.text_tertiary);
+                y += row_h;
+            }
+        }
+        y
+    }
+
+    /// The registry page's left pane: one row per category of finding.
+    fn draw_categories(&mut self, list: Rect, p: &crate::look::Palette, bg: Color) {
+        let sc = self.sc;
+        let radius = 8.0 * sc;
+        self.round(list, radius, bg);
+        self.outline(list, radius, p.border);
+        self.clip(list.inset(1.0));
+        let row_h = self.s.row_h();
+        let mut rows: Vec<(Option<String>, String, usize)> = vec![(None, "All entries".into(), self.s.reg_findings.len())];
+        for (c, n) in self.s.reg_categories() {
+            rows.push((Some(c.clone()), c, n));
+        }
+        let scroll = self.s.list_scroll;
+        for (n, (filter, label, count)) in rows.into_iter().enumerate() {
+            let y = list.y + 4.0 * sc + n as f32 * row_h - scroll;
+            let r = Rect::new(list.x + 4.0 * sc, y, list.w - 8.0 * sc, row_h - 2.0 * sc);
+            let selected = self.s.reg_filter == filter;
+            let hover = self.hit(r, Action::RegFilter(filter));
+            if selected {
+                self.round(r, 4.0 * sc, p.selection);
+                self.round(Rect::new(r.x, r.y + r.h * 0.25, 3.0 * sc, r.h * 0.5), 1.5 * sc, p.accent);
+            } else if hover {
+                self.round(r, 4.0 * sc, p.hover);
+            }
+            self.text(&label, if selected { &self.fonts.semibold } else { &self.fonts.regular }, Rect::new(r.x + 12.0 * sc, r.y, r.w - 70.0 * sc, r.h), p.text);
+            self.text(&count.to_string(), &self.fonts.small_right, Rect::new(r.right() - 60.0 * sc, r.y, 48.0 * sc, r.h), p.text_secondary);
+        }
+        self.unclip();
+    }
+
+    /// The registry page's right pane: the findings of the chosen category.
+    fn draw_registry(&mut self, d: Rect, p: &crate::look::Palette, bg: Color) {
+        let sc = self.sc;
+        let radius = 8.0 * sc;
+        self.round(d, radius, bg);
+        self.outline(d, radius, p.border);
+        let pad = 20.0 * sc;
+        let bar_h = 64.0 * sc;
+        let body = Rect::new(d.x, d.y, d.w, d.h - bar_h);
+        self.clip(body.inset(1.0));
+        let scroll = self.s.detail_scroll;
+        let mut y = d.y + pad - scroll;
+        let x = d.x + pad;
+        let w = d.w - 2.0 * pad;
+        self.text("Registry entries that point at things that are gone", &self.fonts.heading, Rect::new(x, y, w, 28.0 * sc), p.text);
+        y += 28.0 * sc;
+        self.text("Start-up entries, program paths, file types, cached names and the like whose program or file no longer exists. Every key is backed up before it is removed.", &self.fonts.small, Rect::new(x, y, w, 20.0 * sc), p.text_secondary);
+        y += 30.0 * sc;
+        let row_h = (self.s.look.text_px() * 3.2 * sc).round();
+        match self.s.phase {
+            Phase::Scanning => {
+                self.text("Reading the registry...", &self.fonts.regular, Rect::new(x, y, w, row_h), p.text_secondary);
+                y += row_h;
+            }
+            Phase::Done => {
+                let done = std::mem::take(&mut self.s.done);
+                y = self.done_rows(&done, x, y, w, p);
+                self.s.done = done;
+            }
+            _ => {
+                let findings = self.s.reg_findings.clone();
+                let checked = self.s.reg_checked.clone();
+                let filter = self.s.reg_filter.clone();
+                let pick = |i: usize| filter.as_deref().is_none_or(|c| State::reg_category_of(&findings[i]) == c);
+                let groups = vec![
+                    ("Pointing at something that is gone".to_string(), (0..findings.len()).filter(|&i| pick(i) && findings[i].confidence != Confidence::Check).collect(), false),
+                    ("Check before removing".to_string(), (0..findings.len()).filter(|&i| pick(i) && findings[i].confidence == Confidence::Check).collect(), true),
+                ];
+                if findings.is_empty() && self.s.reg_scanned {
+                    self.text("Nothing found: every checked entry points at something that exists.", &self.fonts.regular, Rect::new(x, y, w, row_h), p.text_secondary);
+                    y += row_h;
+                }
+                y = self.findings_rows(&findings, &checked, groups, x, y, w, p);
+            }
+        }
+        self.s.detail_height = y + scroll - d.y + pad;
+        self.unclip();
+        self.draw_status(d, bar_h, p);
+    }
+
+    /// The rows of a finished clean: a mark, what it was, what happened.
+    fn done_rows(&mut self, done: &[Done], x: f32, mut y: f32, w: f32, p: &crate::look::Palette) -> f32 {
+        let sc = self.sc;
+        let row_h = (self.s.look.text_px() * 3.2 * sc).round();
+        for dn in done {
+            let r = Rect::new(x, y, w, row_h);
+            let m = Rect::new(r.x, r.y + r.h * 0.27 - 8.0 * sc, 16.0 * sc, 16.0 * sc);
+            if dn.ok {
+                self.line(m.x + m.w * 0.15, m.y + m.h * 0.55, m.x + m.w * 0.4, m.y + m.h * 0.8, 2.0 * sc, p.accent);
+                self.line(m.x + m.w * 0.4, m.y + m.h * 0.8, m.x + m.w * 0.9, m.y + m.h * 0.2, 2.0 * sc, p.accent);
+            } else {
+                self.line(m.x + m.w * 0.2, m.y + m.h * 0.2, m.x + m.w * 0.8, m.y + m.h * 0.8, 2.0 * sc, p.danger);
+                self.line(m.x + m.w * 0.8, m.y + m.h * 0.2, m.x + m.w * 0.2, m.y + m.h * 0.8, 2.0 * sc, p.danger);
+            }
+            let kind = dn.finding.kind.label();
+            self.text(kind, &self.fonts.small, Rect::new(r.x + 24.0 * sc, r.y, 110.0 * sc, r.h * 0.55), p.text_secondary);
+            let mut loc = dn.finding.location.clone();
+            if let Some(v) = &dn.finding.value {
+                loc.push_str(&format!("  ·  {v}"));
+            }
+            self.text(&loc, &self.fonts.regular, Rect::new(r.x + 136.0 * sc, r.y, r.w - 136.0 * sc, r.h * 0.55), p.text);
+            self.text(&dn.detail, &self.fonts.small, Rect::new(r.x + 24.0 * sc, r.y + r.h * 0.5, r.w - 24.0 * sc, r.h * 0.45), if dn.ok { p.text_tertiary } else { p.danger });
+            y += row_h;
+        }
+        y
+    }
+
     /// The bottom bar: buttons and the status line.
     fn draw_status(&mut self, d: Rect, bar_h: f32, p: &crate::look::Palette) {
         let sc = self.sc;
@@ -1348,6 +1599,25 @@ impl<'a> Painter<'a> {
         let mut right = bar.right() - pad;
         let status = self.s.status.clone();
         match self.s.phase {
+            Phase::Idle if self.s.page == Page::Registry => {
+                let any = self.s.reg_checked.iter().any(|&c| c);
+                let mut buttons: Vec<(String, bool, bool, Action)> = Vec::new();
+                match self.s.confirm {
+                    Some(_) => buttons.push(("Click again to remove the ticked entries".into(), false, true, Action::RegClean)),
+                    None => {
+                        if any {
+                            buttons.push(("Remove the ticked entries".into(), true, false, Action::RegClean));
+                        }
+                        buttons.push(("Scan again".into(), false, false, Action::RegScan));
+                    }
+                }
+                for (label, primary, danger, action) in buttons.into_iter().rev() {
+                    let w = self.s.text_width(&label, &self.fonts.semibold) + 28.0 * sc;
+                    let r = Rect::new(right - w, by, w, bh);
+                    self.button(r, &label, primary, danger, action);
+                    right -= w + 10.0 * sc;
+                }
+            }
             Phase::Idle if self.s.report.is_some() => {
                 let any = self.s.checked.iter().any(|&c| c);
                 let has_uninstaller = self.s.report.as_ref().is_some_and(|r| !r.app.uninstall_command.is_empty());

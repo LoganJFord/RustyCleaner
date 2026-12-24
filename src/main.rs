@@ -12,6 +12,8 @@ fn usage() -> ExitCode {
            --yes            do not ask\n\
            --all            also remove the \"check first\" group\n\
            --skip-uninstaller   only remove leftovers\n\
+         rustycleaner registry         registry entries that point at programs and files that are gone\n\
+         rustycleaner registry --clean remove them (asks first; --yes, --all as above)\n\
          rustycleaner --uninstall      remove RustyCleaner's own data (backups)"
     );
     ExitCode::from(2)
@@ -35,7 +37,7 @@ fn main() -> ExitCode {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     // No command: the window. (rustyfiles starts it with --theme and --lang only.)
-    let is_cli = args.iter().any(|a| matches!(a.as_str(), "list" | "scan" | "clean" | "--uninstall" | "--help" | "-h"));
+    let is_cli = args.iter().any(|a| matches!(a.as_str(), "list" | "scan" | "clean" | "registry" | "--uninstall" | "--help" | "-h"));
     if !is_cli {
         return ExitCode::from(rustycleaner::ui::run(&args) as u8);
     }
@@ -44,7 +46,7 @@ fn main() -> ExitCode {
         let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
     }
     let flag = |f: &str| args.iter().any(|a| a == f);
-    let (json, yes, all, skip_uninstaller) = (flag("--json"), flag("--yes"), flag("--all"), flag("--skip-uninstaller"));
+    let (json, yes, all, skip_uninstaller, do_clean) = (flag("--json"), flag("--yes"), flag("--all"), flag("--skip-uninstaller"), flag("--clean"));
     if flag("--uninstall") {
         return match cleanout_own() {
             Ok(m) => {
@@ -60,6 +62,63 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().filter(|a| !a.starts_with("--")).map(String::as_str).collect();
     let apps = rustycleaner::apps::installed();
     match args.as_slice() {
+        ["registry"] => {
+            let findings = rustycleaner::registry::scan();
+            if json && !do_clean {
+                println!("{}", serde_json::to_string_pretty(&findings).unwrap());
+                return ExitCode::SUCCESS;
+            }
+            for (conf, title) in [(Confidence::Likely, "Pointing at something that is gone"), (Confidence::Check, "Check before removing")] {
+                let group: Vec<_> = findings.iter().filter(|f| f.confidence == conf).collect();
+                if group.is_empty() {
+                    continue;
+                }
+                println!("== {title} ({})", group.len());
+                for f in group {
+                    let value = f.value.as_deref().map(|v| format!("  value \"{v}\"")).unwrap_or_default();
+                    println!("{:<15} {}{}\n{:<15}   {}", f.kind.label(), f.location, value, "", f.reason);
+                }
+            }
+            if findings.is_empty() {
+                println!("Nothing found: every checked entry points at something that exists.");
+            }
+            if !do_clean {
+                println!("\nNothing was changed.");
+                return ExitCode::SUCCESS;
+            }
+            let chosen: Vec<_> = findings.iter().filter(|f| all || f.confidence != Confidence::Check).cloned().collect();
+            if chosen.is_empty() {
+                println!("\nNothing to remove.");
+                return ExitCode::SUCCESS;
+            }
+            println!("\n{} entries will be removed. Each key is exported to a backup first.", chosen.len());
+            if !yes {
+                print!("Go ahead? [y/N] ");
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+                if !line.trim().eq_ignore_ascii_case("y") {
+                    println!("Nothing was changed.");
+                    return ExitCode::SUCCESS;
+                }
+            }
+            let registry_app = rustycleaner::model::App { name: "Registry".into(), ..Default::default() };
+            let mut cleaner = match rustycleaner::clean::Cleaner::new(&registry_app) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            cleaner.remove(&chosen);
+            let failed = cleaner.done.iter().filter(|d| !d.ok).count();
+            for d in &cleaner.done {
+                println!("{} {}{}\n      {}", if d.ok { "ok  " } else { "FAIL" }, d.finding.location, d.finding.value.as_deref().map(|v| format!("  value \"{v}\"")).unwrap_or_default(), d.detail);
+            }
+            println!("\n{} removed, {} failed. Backups: {}", cleaner.done.len() - failed, failed, cleaner.backup_dir.display());
+            if failed > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+        }
         ["list", rest @ ..] => {
             let query = rest.join(" ");
             let hits: Vec<_> = if query.is_empty() { apps.iter().collect() } else { find_apps(&apps, &query) };

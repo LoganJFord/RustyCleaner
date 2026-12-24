@@ -152,10 +152,17 @@ impl Cleaner {
     }
 
     /// `reg.exe export` writes a .reg file that restores the key when opened.
+    /// A WOW6432Node path is exported from the 32-bit view it really lives in.
     fn export_key(&self, finding: &Finding, key: &str) -> Result<PathBuf, String> {
         let file = self.backup_path(finding, "reg");
-        let status = hidden(&mut Command::new("reg.exe"))
-            .args(["export", key, &file.to_string_lossy(), "/y"])
+        let wow64 = key.to_ascii_lowercase().contains("\\wow6432node\\");
+        let plain = key.replacen("\\WOW6432Node", "", 1).replacen("\\wow6432node", "", 1);
+        let mut cmd = Command::new("reg.exe");
+        cmd.args(["export", &plain, &file.to_string_lossy(), "/y"]);
+        if wow64 {
+            cmd.arg("/reg:32");
+        }
+        let status = hidden(&mut cmd)
             .status()
             .map_err(|e| format!("could not run reg.exe: {e}"))?;
         if status.success() && file.is_file() {
@@ -176,9 +183,14 @@ impl Cleaner {
             }
             Kind::RegistryKey => {
                 let (hive, path, wow64) = split_reg_path(&f.location)?;
-                let backup = self.export_key(f, &f.location.replace("\\WOW6432Node", ""))?;
+                let backup = self.export_key(f, &f.location)?;
                 let view = if wow64 { winreg::enums::KEY_WOW64_32KEY } else { winreg::enums::KEY_WOW64_64KEY };
-                let (parent, leaf) = path.rsplit_once('\\').ok_or("refusing to delete a root key")?;
+                // A file type or program type sits right under HKEY_CLASSES_ROOT; elsewhere a hive's direct children are never ours.
+                let (parent, leaf) = match path.rsplit_once('\\') {
+                    Some(pair) => pair,
+                    None if hive.name == win::HKCR.name => ("", path.as_str()),
+                    None => return Err("refusing to delete a key right under a hive".into()),
+                };
                 let parent_key = winreg::RegKey::predef(hive.key)
                     .open_subkey_with_flags(parent, winreg::enums::KEY_ALL_ACCESS | view)
                     .map_err(|e| format!("could not open the parent key: {e}"))?;
@@ -188,7 +200,7 @@ impl Cleaner {
             Kind::RegistryValue => {
                 let (hive, path, wow64) = split_reg_path(&f.location)?;
                 let value = f.value.as_deref().ok_or("no value name")?;
-                let backup = self.export_key(f, &f.location.replace("\\WOW6432Node", ""))?;
+                let backup = self.export_key(f, &f.location)?;
                 let view = if wow64 { winreg::enums::KEY_WOW64_32KEY } else { winreg::enums::KEY_WOW64_64KEY };
                 let key = winreg::RegKey::predef(hive.key)
                     .open_subkey_with_flags(&path, winreg::enums::KEY_ALL_ACCESS | view)
@@ -260,6 +272,7 @@ pub fn split_reg_path(full: &str) -> Result<(win::Hive, String, bool), String> {
     let hive = match hive_name {
         "HKEY_LOCAL_MACHINE" => win::HKLM,
         "HKEY_CURRENT_USER" => win::HKCU,
+        "HKEY_CLASSES_ROOT" => win::HKCR,
         _ => return Err(format!("unsupported hive {hive_name}")),
     };
     let wow64 = path.to_ascii_lowercase().contains("\\wow6432node\\") || path.to_ascii_lowercase().starts_with("software\\wow6432node");
