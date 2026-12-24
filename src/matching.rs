@@ -265,6 +265,29 @@ pub fn find_apps<'a>(apps: &'a [App], query: &str) -> Vec<&'a App> {
     apps.iter().filter(|a| a.name.to_lowercase().contains(&q)).collect()
 }
 
+/// Splits an uninstall command into program and arguments. MSI entries become
+/// `msiexec.exe /x {product}` so Windows Installer handles them.
+pub fn split_command(command: &str) -> Option<(String, String)> {
+    let c = command.trim();
+    if c.is_empty() {
+        return None;
+    }
+    let lower = c.to_ascii_lowercase();
+    if lower.contains("msiexec") {
+        let start = c.find('{')?;
+        let end = c[start..].find('}')? + start + 1;
+        return Some(("msiexec.exe".into(), format!("/x {}", &c[start..end])));
+    }
+    if let Some(rest) = c.strip_prefix('"') {
+        let (exe, args) = rest.split_once('"')?;
+        return Some((exe.to_string(), args.trim().to_string()));
+    }
+    match lower.find(".exe") {
+        Some(i) => Some((c[..i + 4].to_string(), c[i + 4..].trim().to_string())),
+        None => c.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())).or(Some((c.to_string(), String::new()))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,6 +389,14 @@ mod tests {
         for n in ["Setup", "bin", "Launcher", "update"] {
             assert_eq!(i.match_name(n), None, "{n}");
         }
+    }
+
+    #[test]
+    fn splits_uninstall_commands() {
+        assert_eq!(split_command("\"C:\\A B\\unins000.exe\" /SILENT"), Some(("C:\\A B\\unins000.exe".into(), "/SILENT".into())));
+        assert_eq!(split_command("MsiExec.exe /I{1234-ABCD}"), Some(("msiexec.exe".into(), "/x {1234-ABCD}".into())));
+        assert_eq!(split_command("C:\\Foo\\uninstall.exe --quiet"), Some(("C:\\Foo\\uninstall.exe".into(), "--quiet".into())));
+        assert_eq!(split_command("   "), None);
     }
 
     #[test]

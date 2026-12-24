@@ -3,14 +3,23 @@
 A small Windows tool that finds what an installed program leaves on the computer: its folders, shortcuts,
 registry keys, start-up entries, services and scheduled tasks, with the reason each one was matched.
 
-**This version only reports. It deletes nothing.**
-
 ```
-rustycleaner list                 every installed program
-rustycleaner list chrome          programs whose name contains "chrome"
-rustycleaner scan "Google Chrome" what belongs to that program
+rustycleaner list                  every installed program
+rustycleaner list chrome           programs whose name contains "chrome"
+rustycleaner scan "Google Chrome"  what belongs to that program; changes nothing
 rustycleaner scan "Google Chrome" --json
+rustycleaner clean "Google Chrome" runs its uninstaller, scans again, shows what is left and asks before removing it
+    --yes                 don't ask
+    --all                 also remove the "check first" group
+    --skip-uninstaller    only remove leftovers
+rustycleaner --uninstall           removes RustyCleaner's own data (the backups)
 ```
+
+Everything `clean` does can be undone: files and folders go to the Recycle Bin, and every registry key, start-up
+entry, service and scheduled task is exported to `%LOCALAPPDATA%\RustyCleaner\backups\<program>-<time>\` before it is
+deleted (open a `.reg` file to put a key back; `schtasks /Create /XML` restores a task). `what-was-done.json` there lists
+every step and its result. Services, machine-wide keys and most tasks need a terminal run as administrator; each one that
+fails says so and is left alone.
 
 Findings come in three groups:
 
@@ -30,7 +39,7 @@ Needs Rust. On Windows: `cargo build --release`. From Linux: `rustup target add 
 
 ## Plan
 
-1. Report only (this).
-2. Uninstall and clean, with everything going to the Recycle Bin and registry keys backed up first.
+1. Report only. Done.
+2. Uninstall and clean, with everything going to the Recycle Bin and registry keys backed up first. Done.
 3. A window that follows rustyfiles' look (`look.json`).
 4. Listing as a rustyfiles add-on.

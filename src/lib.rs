@@ -11,3 +11,5 @@ pub mod model;
 pub mod apps;
 #[cfg(windows)]
 pub mod scan;
+#[cfg(windows)]
+pub mod clean;

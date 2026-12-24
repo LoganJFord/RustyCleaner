@@ -5,7 +5,12 @@ fn usage() -> ExitCode {
         "RustyCleaner 0.1: finds what a program leaves on the computer. Reports only; deletes nothing.\n\n\
          rustycleaner list [text]      installed programs, or those whose name contains text\n\
          rustycleaner scan <name>      what belongs to the program with that name\n\
-         rustycleaner scan <name> --json   the same, as JSON"
+         rustycleaner scan <name> --json   the same, as JSON\n\
+         rustycleaner clean <name>     run its uninstaller, then remove what is left (asks first)\n\
+           --yes            do not ask\n\
+           --all            also remove the \"check first\" group\n\
+           --skip-uninstaller   only remove leftovers\n\
+         rustycleaner --uninstall      remove RustyCleaner's own data (backups)"
     );
     ExitCode::from(2)
 }
@@ -17,13 +22,31 @@ fn main() -> ExitCode {
 }
 
 #[cfg(windows)]
+fn cleanout_own() -> Result<String, String> {
+    rustycleaner::clean::remove_own_data()
+}
+
+#[cfg(windows)]
 fn main() -> ExitCode {
     use rustycleaner::matching::find_apps;
     use rustycleaner::model::Confidence;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let json = args.iter().any(|a| a == "--json");
-    let args: Vec<&str> = args.iter().filter(|a| *a != "--json").map(String::as_str).collect();
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    let (json, yes, all, skip_uninstaller) = (flag("--json"), flag("--yes"), flag("--all"), flag("--skip-uninstaller"));
+    if flag("--uninstall") {
+        return match cleanout_own() {
+            Ok(m) => {
+                println!("{m}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let args: Vec<&str> = args.iter().filter(|a| !a.starts_with("--")).map(String::as_str).collect();
     let apps = rustycleaner::apps::installed();
     match args.as_slice() {
         ["list", rest @ ..] => {
@@ -40,7 +63,7 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        ["scan", rest @ ..] if !rest.is_empty() => {
+        [verb @ ("scan" | "clean"), rest @ ..] if !rest.is_empty() => {
             let query = rest.join(" ");
             let hits = find_apps(&apps, &query);
             let app = match hits.as_slice() {
@@ -57,8 +80,17 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let report = rustycleaner::scan::scan(app, &apps);
-            if json {
+            let mut report = rustycleaner::scan::scan(app, &apps);
+            if *verb == "clean" && !skip_uninstaller && !report.app.uninstall_command.is_empty() {
+                println!("Running the program's own uninstaller: {}", report.app.uninstall_command);
+                match rustycleaner::clean::run_uninstaller(&report.app) {
+                    Ok(code) => println!("The uninstaller finished with code {code}. Looking at what is left..."),
+                    Err(e) => println!("The uninstaller did not run ({e}). Looking at what is there anyway..."),
+                }
+                let apps = rustycleaner::apps::installed();
+                report = rustycleaner::scan::scan(app, &apps);
+            }
+            if json && *verb == "scan" {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
                 return ExitCode::SUCCESS;
             }
@@ -95,8 +127,54 @@ fn main() -> ExitCode {
                     println!("- {n}");
                 }
             }
-            println!("\nNothing was changed. This version only reports.");
-            ExitCode::SUCCESS
+            if *verb == "scan" {
+                println!("\nNothing was changed.");
+                return ExitCode::SUCCESS;
+            }
+            let chosen: Vec<_> = report
+                .findings
+                .iter()
+                .filter(|f| all || f.confidence != Confidence::Check)
+                .cloned()
+                .collect();
+            if chosen.is_empty() {
+                println!("\nNothing left to remove.");
+                return ExitCode::SUCCESS;
+            }
+            println!("\n{} items will be removed{}. Files go to the Recycle Bin; keys, services and tasks are backed up first.",
+                chosen.len(), if all { "" } else { " (the \"check first\" group stays unless you pass --all)" });
+            if !yes {
+                print!("Go ahead? [y/N] ");
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+                if !line.trim().eq_ignore_ascii_case("y") {
+                    println!("Nothing was changed.");
+                    return ExitCode::SUCCESS;
+                }
+            }
+            let mut cleaner = match rustycleaner::clean::Cleaner::new(&report.app) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            cleaner.remove(&chosen);
+            let failed = cleaner.done.iter().filter(|d| !d.ok).count();
+            for d in &cleaner.done {
+                println!("{} {:<15} {}{}\n{:<17}   {}", if d.ok { "ok  " } else { "FAIL" }, d.finding.kind.label(), d.finding.location,
+                    d.finding.value.as_deref().map(|v| format!("  value \"{v}\"")).unwrap_or_default(), "", d.detail);
+            }
+            println!("\n{} removed, {} failed. Backups: {}", cleaner.done.len() - failed, failed, cleaner.backup_dir.display());
+            if failed > 0 {
+                println!("Items that failed with access denied need a terminal run as administrator.");
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&cleaner.done).unwrap());
+            }
+            if failed > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
         _ => usage(),
     }
