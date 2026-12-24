@@ -3,6 +3,13 @@
 A small Windows tool that finds what an installed program leaves on the computer: its folders, shortcuts,
 registry keys, start-up entries, services and scheduled tasks, with the reason each one was matched.
 
+**Double-click `rustycleaner.exe` to open the window**: pick a program on the left, untick anything you want to keep,
+then *Uninstall and clean* (runs the program's own uninstaller first) or *Remove leftovers only*. Both ask for a second
+click before anything happens. The window follows rustyfiles' look (`look.json`: theme, colours, accent, font, text size)
+when started as an add-on, and Windows' light/dark setting otherwise.
+
+The same from a terminal:
+
 ```
 rustycleaner list                  every installed program
 rustycleaner list chrome           programs whose name contains "chrome"
@@ -41,5 +48,5 @@ Needs Rust. On Windows: `cargo build --release`. From Linux: `rustup target add 
 
 1. Report only. Done.
 2. Uninstall and clean, with everything going to the Recycle Bin and registry keys backed up first. Done.
-3. A window that follows rustyfiles' look (`look.json`).
+3. A window that follows rustyfiles' look (`look.json`). Done, except the see-through materials (Mica, Acrylic, HyperGlass), which draw as solid for now.
 4. Listing as a rustyfiles add-on.

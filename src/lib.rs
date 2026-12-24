@@ -5,6 +5,7 @@
 pub mod matching;
 #[cfg(windows)]
 pub mod win;
+pub mod look;
 pub mod model;
 
 #[cfg(windows)]
@@ -13,3 +14,5 @@ pub mod apps;
 pub mod scan;
 #[cfg(windows)]
 pub mod clean;
+#[cfg(windows)]
+pub mod ui;

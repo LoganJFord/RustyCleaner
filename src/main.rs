@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::process::ExitCode;
 
 fn usage() -> ExitCode {
@@ -32,6 +34,15 @@ fn main() -> ExitCode {
     use rustycleaner::model::Confidence;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // No command: the window. (rustyfiles starts it with --theme and --lang only.)
+    let is_cli = args.iter().any(|a| matches!(a.as_str(), "list" | "scan" | "clean" | "--uninstall" | "--help" | "-h"));
+    if !is_cli {
+        return ExitCode::from(rustycleaner::ui::run(&args) as u8);
+    }
+    unsafe {
+        // A windowed program has no console; borrow the one it was started from.
+        let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
+    }
     let flag = |f: &str| args.iter().any(|a| a == f);
     let (json, yes, all, skip_uninstaller) = (flag("--json"), flag("--yes"), flag("--all"), flag("--skip-uninstaller"));
     if flag("--uninstall") {
