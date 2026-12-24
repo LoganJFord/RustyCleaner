@@ -59,6 +59,6 @@ Needs Rust. On Windows: `cargo build --release`. From Linux: `rustup target add 
 
 rustyfiles starts it with `--theme <system|light|dark|black> --lang <code>` and `RUSTYFILES_LOOK` pointing at `look.json`;
 without those it looks for `look.json` two folders up and otherwise follows Windows' theme. It keeps nothing outside its
-own folder but `%LOCALAPPDATA%\RustyCleaner` (the backups), which `--uninstall` removes. To try it before it is listed:
-put the zip's URL, SHA-256 and size into a copy of `addon-entry.json` wrapped as `{"addons": [ ... ]}`, and start rustyfiles
-with `RUSTYFILES_ADDONS_MANIFEST=<that file>`, `RUSTYFILES_CONFIG_DIR=<an empty folder>` and `RUSTYFILES_MULTI_INSTANCE=1`.
+own folder but `%LOCALAPPDATA%\RustyCleaner` (the backups), which `--uninstall` removes. To try it before it is listed, run
+`scripts\\try-in-rustyfiles.ps1`: it starts a separate copy of rustyfiles (your settings untouched) whose add-on list is
+`addons.local.json`, the same entry wrapped as a list.

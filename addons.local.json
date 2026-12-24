@@ -1,0 +1,35 @@
+{
+  "addons": [
+    {
+      "id": "rustycleaner",
+      "name": "RustyCleaner",
+      "version": "0.1.0",
+      "license": "MIT",
+      "by": "community",
+      "author": "LoganJFord",
+      "experimental": true,
+      "source": "https://github.com/LoganJFord/RustyCleaner",
+      "files": {
+        "x64": {
+          "url": "https://github.com/LoganJFord/RustyCleaner/releases/download/v0.1.0/rustycleaner-0.1.0-x64.zip",
+          "sha256": "0eef04b40de4075a3b06d1cc7378eca31311ce8c54d9f961acf25bc8999b308c",
+          "size": 472016
+        },
+        "arm64": {
+          "url": "https://github.com/LoganJFord/RustyCleaner/releases/download/v0.1.0/rustycleaner-0.1.0-arm64.zip",
+          "sha256": "129f892cd78a59c7e9d0d7cbe397d3bbf5eddb7c01b6b35e9bba7d4e64991175",
+          "size": 452554
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://raw.githubusercontent.com/LoganJFord/RustyCleaner/main/assets/rustycleaner-256.png",
+      "summary": "Uninstall a program and remove what it leaves behind: folders, shortcuts, registry keys, start-up entries, services and tasks",
+      "description": "RustyCleaner lists the programs Windows knows, shows what each one would leave on the disk and in the registry after its own uninstaller ran, and removes what you tick. Every match says why it was made and is grouped as certain, very likely or check first. Files and folders go to the Recycle Bin; registry keys, start-up entries, services and scheduled tasks are exported to %LOCALAPPDATA%\\RustyCleaner\\backups before they are deleted. It uses no network.",
+      "usage": "Open it, pick a program on the left, untick anything you want to keep, then Uninstall and clean (runs the program's own uninstaller first) or Remove leftovers only. Both ask for a second click. Backups are in %LOCALAPPDATA%\\RustyCleaner\\backups; --uninstall removes them.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/LoganJFord/RustyCleaner/main/assets/screenshot-dark.png",
+        "https://raw.githubusercontent.com/LoganJFord/RustyCleaner/main/assets/screenshot-registry.png"
+      ]
+    }
+  ]
+}
