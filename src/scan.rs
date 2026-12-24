@@ -91,9 +91,40 @@ impl Scanner<'_> {
             .map(|o| o.name.as_str())
     }
 
+    /// Other programs whose folder is this program's folder, or inside it.
+    fn sharers(&self) -> Vec<&str> {
+        let Some(d) = self.dir.as_deref() else { return Vec::new() };
+        self.others.iter().filter(|o| o.dir.as_deref().is_some_and(|od| is_within(od, d))).map(|o| o.name.as_str()).collect()
+    }
+
+    /// Whether `text` names something in this program's folder, and not in a folder another program has there.
+    fn text_hits(&self, text: &str) -> bool {
+        let Some(d) = self.dir.as_deref() else { return false };
+        text_points_into(text, d) && !self.others.iter().any(|o| o.dir.as_deref().is_some_and(|od| is_within(od, d) && text_points_into(text, od)))
+    }
+
+    /// `text_hits` for a file's bytes (a shortcut, a task's XML).
+    fn bytes_hit(&self, bytes: &[u8]) -> bool {
+        let Some(d) = self.dir.as_deref() else { return false };
+        bytes_point_into(bytes, d) && !self.others.iter().any(|o| o.dir.as_deref().is_some_and(|od| is_within(od, d) && bytes_point_into(bytes, od)))
+    }
+
     fn install_folder(&mut self) {
         if let Some(d) = self.app.install_dir.clone() {
-            self.add_folder(Path::new(&d), Confidence::Certain, "The program's install folder".into());
+            let sharers = self.sharers();
+            if sharers.is_empty() {
+                self.add_folder(Path::new(&d), Confidence::Certain, "The program's install folder".into());
+            } else {
+                // A folder other programs live in too (all of Adobe's, Steam's with its games) is never offered whole.
+                let mut names: Vec<String> = sharers.iter().take(3).map(|n| format!("\"{n}\"")).collect();
+                if sharers.len() > 3 {
+                    names.push(format!("{} more", sharers.len() - 3));
+                }
+                self.notes.push(format!(
+                    "The install folder {d} also holds {}, so it is not offered. Remove the program's own files from it by hand.",
+                    names.join(", ")
+                ));
+            }
         } else {
             self.notes.push("Windows did not record an install folder, so only name matches are possible.".into());
         }
@@ -207,10 +238,7 @@ impl Scanner<'_> {
                     }
                     stack.push(path);
                 } else if ft.is_file() && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk") || x.eq_ignore_ascii_case("url")) {
-                    let target_hit = match (&self.dir, std::fs::read(&path)) {
-                        (Some(d), Ok(bytes)) => bytes_point_into(&bytes, d),
-                        _ => false,
-                    };
+                    let target_hit = std::fs::read(&path).is_ok_and(|bytes| self.bytes_hit(&bytes));
                     let size = e.metadata().ok().map(|m| m.len());
                     if target_hit {
                         self.add(Kind::Shortcut, Confidence::Certain, path.to_string_lossy().into_owned(), None, "Points into the program's install folder".into(), size);
@@ -262,7 +290,7 @@ impl Scanner<'_> {
             let path = format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\{sub}");
             let Some(key) = win::open(hive, &path, wow64) else { continue };
             for (name, data) in win::string_values(&key) {
-                let hit = self.dir.as_deref().is_some_and(|d| text_points_into(&win::expand(&data), d));
+                let hit = self.text_hits(&win::expand(&data));
                 if hit {
                     self.add(Kind::RegistryValue, Confidence::Certain, Self::reg_path(hive, wow64, &path), Some(name), "Starts something from the program's install folder at sign-in".into(), None);
                 } else if let Some((conf, reason)) = judge_name(&self.id, &self.others, &name, false) {
@@ -279,7 +307,7 @@ impl Scanner<'_> {
         for name in win::subkeys(&root) {
             let Some(k) = win::open(hive, &format!("{path}\\{name}"), wow64) else { continue };
             let target = win::string(&k, "").map(|s| win::expand(&s)).unwrap_or_default();
-            if self.dir.as_deref().is_some_and(|d| text_points_into(&target, d)) {
+            if self.text_hits(&target) {
                 self.add(Kind::RegistryKey, Confidence::Certain, Self::reg_path(hive, wow64, &format!("{path}\\{name}")), None, "Registers a program file from the install folder".into(), None);
             }
         }
@@ -294,7 +322,7 @@ impl Scanner<'_> {
         for name in win::subkeys(&root) {
             let Some(k) = win::open(HKLM, &format!("{path}\\{name}"), false) else { continue };
             let image = win::string(&k, "ImagePath").map(|s| win::expand(&s)).unwrap_or_default();
-            let hit = self.dir.as_deref().is_some_and(|d| text_points_into(&image, d));
+            let hit = self.text_hits(&image);
             if hit {
                 let display = win::string(&k, "DisplayName").unwrap_or_else(|| name.clone());
                 let kind = if win::dword(&k, "Type").is_some_and(|t| t & 0x3 != 0) { "Driver" } else { "Service" };
@@ -331,7 +359,7 @@ impl Scanner<'_> {
                         continue;
                     }
                 };
-                let hit = self.dir.as_deref().is_some_and(|d| bytes_point_into(&xml, d));
+                let hit = self.bytes_hit(&xml);
                 if hit {
                     self.add(Kind::ScheduledTask, Confidence::Certain, format!("\\{name}"), None, "Runs something from the program's install folder".into(), None);
                 } else {

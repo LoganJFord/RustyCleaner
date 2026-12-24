@@ -6,44 +6,100 @@
 use crate::model::{Confidence, Finding, Kind};
 use std::path::Path;
 
-/// The program file a command line or icon reference names, if any.
-/// `"C:\A\b.exe" /x` → `C:\A\b.exe`; `C:\A\b.exe,0` → `C:\A\b.exe`;
-/// `rundll32.exe C:\A\c.dll,Fn` → `C:\A\c.dll`.
-pub fn target_of(command: &str) -> Option<String> {
+/// File types a command line or icon reference can end in.
+const EXTS: [&str; 16] = [".exe", ".dll", ".cpl", ".ocx", ".ax", ".sys", ".scr", ".com", ".bat", ".cmd", ".ico", ".wsf", ".vbs", ".js", ".ps1", ".msi"];
+
+/// Programs that run what their first argument names.
+const HOSTS: [&str; 9] = ["rundll32", "regsvr32", "cmd", "powershell", "pwsh", "wscript", "cscript", "mshta", "explorer"];
+
+/// A command line's first token and what follows it. A quoted token ends at the closing quote. An unquoted one ends where
+/// a known extension is followed by a space, a comma, a quote or the end (so `.scr` inside `Microsoft.ScreenSketch` does
+/// not count), else at the first space or comma.
+fn first_token(c: &str) -> (String, &str) {
+    if let Some(rest) = c.strip_prefix('"') {
+        return match rest.split_once('"') {
+            Some((token, after)) => (token.to_string(), after),
+            None => (rest.to_string(), ""),
+        };
+    }
+    let lower = c.to_ascii_lowercase();
+    let delimited = |end: usize| c[end..].chars().next().is_none_or(|ch| matches!(ch, ' ' | ',' | '"'));
+    let mut best: Option<usize> = None;
+    for e in EXTS {
+        let mut from = 0;
+        while let Some(i) = lower[from..].find(e) {
+            let end = from + i + e.len();
+            if delimited(end) {
+                best = Some(best.map_or(end, |b| b.min(end)));
+                break;
+            }
+            from = end;
+        }
+    }
+    let end = best.unwrap_or_else(|| c.find([' ', ',']).unwrap_or(c.len()));
+    (c[..end].to_string(), &c[end..])
+}
+
+/// The files a command line or icon reference may name, the way Windows reads it; the entry is dead only if none exists.
+/// `"C:\A\b.exe" /x` → `C:\A\b.exe`; `C:\A\b.exe,0` → `C:\A\b.exe`; `rundll32.exe C:\A\c.dll,Fn` → `C:\A\c.dll`.
+/// Without an extension Windows adds `.exe`, and an unquoted path with spaces is read as far as it takes to find a file:
+/// `C:\P F\a b` → `C:\P`, `C:\P.exe`, `C:\P F\a`, …, `C:\P F\a b.exe`.
+pub fn targets_of(command: &str) -> Vec<String> {
     let c = command.trim();
     if c.is_empty() {
-        return None;
+        return Vec::new();
     }
-    let first = if let Some(rest) = c.strip_prefix('"') {
-        rest.split('"').next()?.to_string()
-    } else {
-        let lower = c.to_ascii_lowercase();
-        let ends = [".exe", ".dll", ".cpl", ".ocx", ".ax", ".sys", ".scr", ".com", ".bat", ".cmd", ".ico", ".ax"];
-        match ends.iter().filter_map(|e| lower.find(e).map(|i| i + e.len())).min() {
-            Some(end) => c[..end].to_string(),
-            None => c.split([' ', ','].as_ref()).next()?.to_string(),
-        }
-    };
+    let quoted = c.starts_with('"');
+    let (first, rest) = first_token(c);
     let first = first.trim().trim_end_matches(',').to_string();
+    if first.is_empty() {
+        return Vec::new();
+    }
     let lower = first.to_ascii_lowercase();
-    let host = ["rundll32", "regsvr32", "cmd", "powershell", "pwsh", "wscript", "cscript", "mshta", "explorer"];
     let stem = lower.rsplit(['\\', '/']).next().unwrap_or("").trim_end_matches(".exe");
-    if host.contains(&stem) {
+    if HOSTS.contains(&stem) {
         // The real target is the first argument.
-        let mut rest = c[c.find(&first).map(|i| i + first.len()).unwrap_or(0)..].trim_start_matches(['"', ' ']);
+        let mut rest = rest.trim_start_matches([' ', ',']);
         while rest.starts_with(['/', '-']) {
             rest = rest.split_once(' ').map(|(_, r)| r).unwrap_or("").trim_start();
         }
         if rest.is_empty() {
-            return None;
+            return Vec::new();
         }
         // Only a real file reference counts: cmd /c echo, powershell -Command ... name nothing on the disk.
-        return target_of(rest).filter(|t| t.to_ascii_lowercase() != lower && (t.contains(['\\', ':']) || Path::new(t).extension().is_some()));
+        let inner = targets_of(rest);
+        let path_like = inner.first().is_some_and(|t| t.to_ascii_lowercase() != lower && (t.contains(['\\', ':']) || Path::new(t).extension().is_some()));
+        return if path_like { inner } else { Vec::new() };
     }
     if first.contains('%') && !first.contains(':') {
-        return None; // a placeholder like %1 or %SystemRoot% that was not expanded
+        return Vec::new(); // a placeholder like %1 or %SystemRoot% that was not expanded
     }
-    Some(first)
+    let mut out = vec![first.clone()];
+    if Path::new(&first).extension().is_none() {
+        out.push(format!("{first}.exe"));
+        if !quoted {
+            let mut cut = first.len();
+            while let Some(i) = c[cut..].find(' ') {
+                cut += i + 1;
+                let next = c[cut..].find(' ').map_or(c.len(), |j| cut + j);
+                let p = c[..next].trim_end_matches(',');
+                if p.contains('"') || out.len() > 16 {
+                    break;
+                }
+                out.push(p.to_string());
+                if Path::new(p).extension().is_none() {
+                    out.push(format!("{p}.exe"));
+                }
+                cut = next;
+            }
+        }
+    }
+    out
+}
+
+/// The program file a command line or icon reference names, if any: the first of `targets_of`.
+pub fn target_of(command: &str) -> Option<String> {
+    targets_of(command).into_iter().next()
 }
 
 /// Whether a path names a specific file this scan can judge: absolute, on a
@@ -117,8 +173,9 @@ mod windows_impl {
         }
 
         fn check(&mut self, key: String, value: Option<String>, reference: &str, what: &'static str, weak: bool) {
-            let Some(target) = target_of(reference) else { return };
-            if self.exists(&target) != Some(false) {
+            let targets = targets_of(reference);
+            let Some(target) = targets.first().cloned() else { return };
+            if targets.iter().any(|t| self.exists(t) != Some(false)) {
                 return;
             }
             let id = format!("{}|{}", key.to_lowercase(), value.as_deref().unwrap_or("").to_lowercase());
@@ -179,7 +236,8 @@ mod windows_impl {
             }
             let location = win::string(&k, "InstallLocation").map(|s| win::expand(&s)).unwrap_or_default();
             let location_gone = is_checkable(&location) && !Path::new(&location).exists();
-            let uninstaller_gone = target_of(&uninstall).map(|t| win::expand(&t)).is_some_and(|t| is_checkable(&t) && !Path::new(&t).exists());
+            let targets: Vec<String> = targets_of(&uninstall).iter().map(|t| win::expand(t)).collect();
+            let uninstaller_gone = !targets.is_empty() && targets.iter().all(|t| is_checkable(t) && !Path::new(t).exists());
             let key = reg_path(hive, wow64, &format!("{path}\\{id}"));
             if uninstaller_gone && (location.is_empty() || location_gone) {
                 let target = target_of(&uninstall).unwrap_or_default();
@@ -268,7 +326,11 @@ mod windows_impl {
             if name.starts_with('.') {
                 let Some(k) = win::open(HKCR, name, false) else { continue };
                 if let Some(progid) = win::string(&k, "") {
-                    if !progid.is_empty() && !lower.contains(&progid.to_lowercase()) {
+                    // (a program type can be a path such as CLSID\{…}, which only opening can check)
+                    let present = progid.is_empty()
+                        || lower.contains(&progid.to_lowercase())
+                        || (progid.contains('\\') && win::open(HKCR, &progid, false).is_some());
+                    if !present {
                         let key = win::join(HKCR, name);
                         if cx.seen.insert(key.to_lowercase()) {
                             cx.findings.push(Finding {
@@ -332,6 +394,20 @@ mod tests {
         assert_eq!(target_of("notepad.exe %1").as_deref(), Some("notepad.exe"));
         assert_eq!(target_of("C:\\windows\\system32\\cmd.exe /c echo hi"), None);
         assert_eq!(target_of("powershell.exe -NoProfile -File C:\\A\\s.ps1").as_deref(), Some("C:\\A\\s.ps1"));
+        // A host with a quoted argument keeps no stray quote.
+        assert_eq!(target_of("\"wscript.exe\" \"C:\\A B\\uninstall.wsf\" -a x").as_deref(), Some("C:\\A B\\uninstall.wsf"));
+        // An extension inside a name is not the end of the path.
+        assert_eq!(target_of("C:\\A\\Microsoft.ScreenSketch_8wekyb3d8bbwe\\SnippingTool.exe,0").as_deref(), Some("C:\\A\\Microsoft.ScreenSketch_8wekyb3d8bbwe\\SnippingTool.exe"));
+    }
+
+    #[test]
+    fn reads_an_unquoted_path_the_way_windows_does() {
+        assert_eq!(
+            targets_of("C:\\Program Files\\NetBird\\netbird-ui service"),
+            ["C:\\Program", "C:\\Program.exe", "C:\\Program Files\\NetBird\\netbird-ui", "C:\\Program Files\\NetBird\\netbird-ui.exe", "C:\\Program Files\\NetBird\\netbird-ui service", "C:\\Program Files\\NetBird\\netbird-ui service.exe"]
+        );
+        assert_eq!(targets_of("\"C:\\A B\\x\" /s"), ["C:\\A B\\x", "C:\\A B\\x.exe"]);
+        assert_eq!(targets_of("C:\\A\\x.exe /s"), ["C:\\A\\x.exe"]);
     }
 
     #[test]
